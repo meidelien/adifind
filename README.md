@@ -110,10 +110,12 @@ Browse the full documentation portal at [documentation](documentation/index.md).
 If you use AdiFind in your research/work, please cite:
 
 ```bibtex
-@software{adifind2026,
-  title = {Computer vision quantification of tumour-adipocyte architecture across obesity-associated cancers predicts breast cancer outcome},
+@article{adifind2026,
+  title = {Computer vision quantification of tumour-adipocyte architecture across obesity-associated cancers reveals a prognostic association in breast cancer},
   author = {Lien, Martin Eide and Hartel, Gunter and Tran, Khoa A and Waddell, Nicola, Brownrigg, Sunniva S, Bouttle, Kelsie and O'Mara, Tracy and Halberg, Nils},
+  journal = {npj Precision Oncology},
   year = {2026},
+  note = {Accepted for publication},
   url = {https://github.com/meidelien/adifind}
 }
 ```
