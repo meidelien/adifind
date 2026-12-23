@@ -115,7 +115,6 @@ If you use AdiFind in your research/work, please cite:
   author = {Lien, Martin Eide and Hartel, Gunter and Tran, Khoa A and Waddell, Nicola, Brownrigg, Sunniva S, Bouttle, Kelsie and O'Mara, Tracy and Halberg, Nils},
   journal = {npj Precision Oncology},
   year = {2026},
-  note = {Accepted for publication},
   url = {https://github.com/meidelien/adifind}
 }
 ```
