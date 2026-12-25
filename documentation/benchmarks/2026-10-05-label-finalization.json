@@ -1,0 +1,235 @@
+{
+  "date": "2026-10-05",
+  "baseline_commit": "d4a802fd1625cd90b7d57776d9469a6173991eaa",
+  "slide": "TCGA-BH-A0EB-01Z-00-DX1.70D7BBA0-214D-4D1A-933C-7CFCDA5416A3.svs",
+  "run_order": [
+    "current_1",
+    "baseline_1",
+    "baseline_2",
+    "current_2"
+  ],
+  "scratch_limit_bytes": 67108864,
+  "checkpoint_directory": "H:\\temp\\adifind_label_benchmark_20261005",
+  "notes": [
+    "Replay timers exclude inference, restoration, hashing and equality checks.",
+    "Finalization includes merge, area filter, numbering, properties and lock/cleanup.",
+    "RSS sampled every 10 ms; full-resolution mask itself remains allocated.",
+    "The benchmark file logger was corrected between first and second pairs for Windows Unicode messages; paired results remain stable.",
+    "Replay GeoJSON written to H:/temp; normal CLI validation writes to the repository on D:."
+  ],
+  "summary": {
+    "baseline": {
+      "finalization": 147.8868355,
+      "export": 41.147131900000005,
+      "finalization_rss_growth_mib": 1606.314453125,
+      "export_rss_growth_mib": 145.5390625,
+      "geojson_bytes": 67107725
+    },
+    "current": {
+      "finalization": 24.7472237,
+      "export": 20.4715438,
+      "finalization_rss_growth_mib": 42.203125,
+      "export_rss_growth_mib": 16.0390625,
+      "geojson_bytes": 18650685
+    },
+    "speedup": {
+      "finalization": 5.975896015357876,
+      "export": 2.0099672160533397
+    }
+  },
+  "runs": [
+    {
+      "backend": "current",
+      "input_sha256": "c0cb8ca9ff0fa66a26e9f5355ec9dc1fb68b58b38b384e746c801c773d795234",
+      "final_sha256": "c7f7c19f3fa3c256432766108698431aecb83e75c6889fd204cc9167cb00af77",
+      "input_matches_baseline": true,
+      "mask_matches_baseline": true,
+      "properties_match_baseline": true,
+      "geojson_matches_baseline": true,
+      "finalization": {
+        "seconds": 25.059523099999993,
+        "rss_start": 47347367936,
+        "rss_peak": 47391465472,
+        "rss_growth": 44097536
+      },
+      "export": {
+        "seconds": 20.8973996,
+        "rss_start": 47389540352,
+        "rss_peak": 47407284224,
+        "rss_growth": 17743872
+      },
+      "shape": [
+        85556,
+        136935
+      ],
+      "mask_bytes": 46862443440,
+      "labels": 18331,
+      "features": 18407,
+      "geojson_bytes": 18650685,
+      "diagnostics": {
+        "mask_backend": "memory",
+        "mask_bytes": 46862443440,
+        "memory_efficient_finalization": true,
+        "label_mapping_path": "cpu_fused",
+        "label_mapping_passes": 1,
+        "peak_ram_percent": 53.5,
+        "peak_ram_used_gb": 68.01733016967773,
+        "peak_gpu_reserved_gb": 0.0,
+        "peak_gpu_percent": 0.0,
+        "initial_unique_labels": 18972,
+        "final_adipocytes": 18331,
+        "label_mapping_seconds": 24.922540600000005,
+        "finalization_seconds": 25.037826538085938
+      },
+      "python": "3.8.17 (default, Jul  5 2023, 20:44:21) [MSC v.1916 64 bit (AMD64)]",
+      "numpy": "1.24.4",
+      "torch": "2.0.1+cu118",
+      "run_name": "current_1"
+    },
+    {
+      "backend": "baseline",
+      "input_sha256": "c0cb8ca9ff0fa66a26e9f5355ec9dc1fb68b58b38b384e746c801c773d795234",
+      "final_sha256": "c7f7c19f3fa3c256432766108698431aecb83e75c6889fd204cc9167cb00af77",
+      "input_matches_baseline": true,
+      "mask_matches_baseline": true,
+      "properties_match_baseline": true,
+      "geojson_matches_baseline": true,
+      "finalization": {
+        "seconds": 148.4122567,
+        "rss_start": 47348740096,
+        "rss_peak": 49031782400,
+        "rss_growth": 1683042304
+      },
+      "export": {
+        "seconds": 40.6682538,
+        "rss_start": 47390867456,
+        "rss_peak": 47543861248,
+        "rss_growth": 152993792
+      },
+      "shape": [
+        85556,
+        136935
+      ],
+      "mask_bytes": 46862443440,
+      "labels": 18331,
+      "features": 18407,
+      "geojson_bytes": 67107725,
+      "diagnostics": {
+        "mask_backend": "memory",
+        "mask_bytes": 46862443440,
+        "memory_efficient_finalization": true,
+        "peak_ram_percent": 53.4,
+        "peak_ram_used_gb": 67.92202758789062,
+        "peak_gpu_reserved_gb": 0.0,
+        "peak_gpu_percent": 0.0,
+        "initial_unique_labels": 18972,
+        "final_adipocytes": 18331,
+        "label_mapping_seconds": 99.26508951187134,
+        "finalization_seconds": 148.40586876869202
+      },
+      "python": "3.8.17 (default, Jul  5 2023, 20:44:21) [MSC v.1916 64 bit (AMD64)]",
+      "numpy": "1.24.4",
+      "torch": "2.0.1+cu118",
+      "run_name": "baseline_1"
+    },
+    {
+      "backend": "baseline",
+      "input_sha256": "c0cb8ca9ff0fa66a26e9f5355ec9dc1fb68b58b38b384e746c801c773d795234",
+      "final_sha256": "c7f7c19f3fa3c256432766108698431aecb83e75c6889fd204cc9167cb00af77",
+      "input_matches_baseline": true,
+      "mask_matches_baseline": true,
+      "properties_match_baseline": true,
+      "geojson_matches_baseline": true,
+      "finalization": {
+        "seconds": 147.36141429999998,
+        "rss_start": 47347888128,
+        "rss_peak": 49033531392,
+        "rss_growth": 1685643264
+      },
+      "export": {
+        "seconds": 41.62601000000001,
+        "rss_start": 47390597120,
+        "rss_peak": 47542820864,
+        "rss_growth": 152223744
+      },
+      "shape": [
+        85556,
+        136935
+      ],
+      "mask_bytes": 46862443440,
+      "labels": 18331,
+      "features": 18407,
+      "geojson_bytes": 67107725,
+      "diagnostics": {
+        "mask_backend": "memory",
+        "mask_bytes": 46862443440,
+        "memory_efficient_finalization": true,
+        "peak_ram_percent": 52.9,
+        "peak_ram_used_gb": 67.2939567565918,
+        "peak_gpu_reserved_gb": 0.0,
+        "peak_gpu_percent": 0.0,
+        "initial_unique_labels": 18972,
+        "final_adipocytes": 18331,
+        "label_mapping_seconds": 98.090891122818,
+        "finalization_seconds": 147.34701585769653
+      },
+      "python": "3.8.17 (default, Jul  5 2023, 20:44:21) [MSC v.1916 64 bit (AMD64)]",
+      "numpy": "1.24.4",
+      "torch": "2.0.1+cu118",
+      "run_name": "baseline_2"
+    },
+    {
+      "backend": "current",
+      "input_sha256": "c0cb8ca9ff0fa66a26e9f5355ec9dc1fb68b58b38b384e746c801c773d795234",
+      "final_sha256": "c7f7c19f3fa3c256432766108698431aecb83e75c6889fd204cc9167cb00af77",
+      "input_matches_baseline": true,
+      "mask_matches_baseline": true,
+      "properties_match_baseline": true,
+      "geojson_matches_baseline": true,
+      "finalization": {
+        "seconds": 24.434924300000006,
+        "rss_start": 47347376128,
+        "rss_peak": 47391784960,
+        "rss_growth": 44408832
+      },
+      "export": {
+        "seconds": 20.045688,
+        "rss_start": 47389437952,
+        "rss_peak": 47405330432,
+        "rss_growth": 15892480
+      },
+      "shape": [
+        85556,
+        136935
+      ],
+      "mask_bytes": 46862443440,
+      "labels": 18331,
+      "features": 18407,
+      "geojson_bytes": 18650685,
+      "diagnostics": {
+        "mask_backend": "memory",
+        "mask_bytes": 46862443440,
+        "memory_efficient_finalization": true,
+        "label_mapping_path": "cpu_fused",
+        "label_mapping_passes": 1,
+        "peak_ram_percent": 53.0,
+        "peak_ram_used_gb": 67.41764068603516,
+        "peak_gpu_reserved_gb": 0.0,
+        "peak_gpu_percent": 0.0,
+        "initial_unique_labels": 18972,
+        "final_adipocytes": 18331,
+        "label_mapping_seconds": 24.2954291,
+        "finalization_seconds": 24.41652488708496
+      },
+      "python": "3.8.17 (default, Jul  5 2023, 20:44:21) [MSC v.1916 64 bit (AMD64)]",
+      "numpy": "1.24.4",
+      "torch": "2.0.1+cu118",
+      "run_name": "current_2"
+    }
+  ],
+  "validation": {
+    "focused_python38_tests": 300,
+    "full_python39_tests": 646,
+    "full_python39_warnings": 1
+  }
+}

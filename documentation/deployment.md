@@ -95,7 +95,11 @@ docker compose run --rm adifind-cpu /data/input/slide.svs --output_dir /data/out
 
 ### Container model paths
 
-The images auto-use canonical bundled model files when they exist under `/app/models`. If no bundled or mounted model files are present, AdiFind will attempt Hugging Face download. The current model repo is private, so unauthenticated container runs should use bundled or mounted canonical model files.
+Docker and Apptainer builds download all three canonical checkpoints into the image model cache. If a checkpoint is missing at runtime, AdiFind can download it on first use; local or mounted model directories can override the cache.
+
+CI builds the CPU image with the actual checkpoints. Its GPU container smoke
+test uses small placeholder files to stay within hosted-runner disk limits;
+normal GPU builds still download the actual checkpoints.
 
 Bundled or mounted model layout:
 
@@ -150,6 +154,8 @@ apptainer build adifind.sif docker/adifind.def
 
 The Apptainer definition follows the same pip-native OpenSlide path as the Docker images and intentionally avoids Conda OpenSlide packages inside the `pytorch/pytorch` base image.
 
+The GPU Docker and Apptainer definitions use the collaborator-tested `pytorch/pytorch:2.3.0-cuda12.1-cudnn8-runtime` base. A supplied `--output_dir` is treated as a bind root: all new single and batch outputs are created beneath `/output/run_{timestamp}/`, so binding `/output` is sufficient.
+
 ### Run a single slide
 
 GPU:
@@ -184,17 +190,17 @@ apptainer run --nv \
 
 ### Shared model cache for offline nodes
 
-Pre-cache models on a node with internet access and Hugging Face access:
+Pre-cache models on a node with internet access to download the checkpoints:
 
 ```bash
-export ADIFIND_CACHE_DIR=/shared/project/adifind_models
-apptainer exec adifind.sif python -c "from model_downloader import ensure_all_models; ensure_all_models()"
+export APPTAINERENV_ADIFIND_CACHE_DIR=/shared/project/adifind_models
+apptainer exec adifind.sif adifind-download-models
 ```
 
 Then bind the same cache on offline compute nodes:
 
 ```bash
-export ADIFIND_CACHE_DIR=/shared/project/adifind_models
+export APPTAINERENV_ADIFIND_CACHE_DIR=/shared/project/adifind_models
 
 apptainer run --nv \
     --bind /shared/project/adifind_models:/shared/project/adifind_models \
@@ -242,6 +248,12 @@ apptainer run --nv \
     adifind.sif /data --output_dir /output --tissue_guidance --dry_run
 ```
 
+Confirm GPU discovery separately when validating a new cluster image:
+
+```bash
+apptainer exec --nv adifind.sif python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
 ### Resource guidance
 
 | Slide size | GPU VRAM | RAM | CPUs |
@@ -258,7 +270,7 @@ Use `--tissue_guidance` for nearly every run. On constrained nodes, combine it w
 ## Models, Cache, and Environment
 
 - Model directories and cache paths are documented in [Configuration](configuration.md).
-- The current Hugging Face model repo is private. Until it is public, use local canonical model files or authenticated Hugging Face access for first-time downloads.
+- The provided installers and container builds pre-download all three canonical model files.
 - For Docker and HPC, prefer explicit model directories or a shared `ADIFIND_CACHE_DIR` so repeated jobs do not re-download assets.
 - Canonical checkpoint filenames are:
   - `adifind_adipocyte.pth`

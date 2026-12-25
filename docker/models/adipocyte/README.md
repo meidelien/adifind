@@ -2,7 +2,7 @@
 
 ## Required File
 
-Place the following file in this directory if you want to bundle the adipocyte model into a Docker image:
+The Docker build downloads this checkpoint automatically. To seed a build with a local copy, place:
 
 - **`adifind_adipocyte.pth`** - The canonical AdiFind adipocyte checkpoint
 
@@ -11,7 +11,7 @@ Place the following file in this directory if you want to bundle the adipocyte m
 - This model is **required** for actual adipocyte inference.
 - The file must keep the canonical name `adifind_adipocyte.pth`.
 - Legacy checkpoint filenames are not supported.
-- If you do not bundle the file, AdiFind will try to download it from Hugging Face on first use. The current model repo is private, so no-token runs should bundle or mount the canonical file instead.
+- If this file is not bundled, it is downloaded automatically during image build.
 
 ## After Adding the Model
 

@@ -2,4 +2,23 @@
 docker/models/**/*.pth
 docker/input/
 docker/output/
+/results
+
+# Python bytecode and runtime-generated files
+__pycache__/
+*.py[cod]
+*.log
+*.log.*
 resolution_cache.json
+
+# Test and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/

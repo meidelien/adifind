@@ -16,6 +16,8 @@ import os
 import csv
 import json
 import logging
+import tempfile
+from contextlib import contextmanager
 import numpy as np
 import typing as t
 import cv2
@@ -26,6 +28,7 @@ from skimage.measure import regionprops, regionprops_table
 # Import from other modules
 from config import config
 from tumor_colors import build_tumor_instance_overlay, get_tumor_instance_alpha
+from spatial_grid import GridLayout
 
 CSV_BASE_FIELDS = [
     'Adipocyte_ID',
@@ -159,7 +162,7 @@ def annotate_image_with_adipocytes(
         from system_utils import get_mpp
 
         # Extract adipocyte properties - use precomputed if available
-        if precomputed_properties is not None and len(precomputed_properties) > 0:
+        if precomputed_properties is not None:
             logging.info("\uD83E\uDDE0 Using pre-computed adipocyte properties (memory-efficient)")
             adipocyte_props = {}
             adipocyte_ids = []
@@ -398,23 +401,9 @@ def create_optimized_mask_overlay(full_mask, mask_areas, adipocyte_ids, target_w
             f"Check MAX_ANNOTATED_PIXELS if memory becomes an issue."
         )
 
-    # Resize mask efficiently; keep labels intact (NEAREST)
-    if scaling_factor != 1.0:
-        try:
-            full_mask_resized = cv2.resize(
-                full_mask.astype(np.int32),
-                (target_width, target_height),
-                interpolation=cv2.INTER_NEAREST
-            )
-        except cv2.error:
-            # Fallback across OpenCV builds: resize as float then cast back
-            full_mask_resized = cv2.resize(
-                full_mask.astype(np.float32),
-                (target_width, target_height),
-                interpolation=cv2.INTER_NEAREST
-            ).astype(full_mask.dtype)
-    else:
-        full_mask_resized = full_mask
+    # Gather only output pixels; never cast the full-resolution slide first.
+    from optimizations.compact_labels import resize_labels_nearest
+    full_mask_resized = resize_labels_nearest(full_mask, target_width, target_height)
 
     # Vectorized color mapping by area
     valid_ids = np.array(adipocyte_ids)
@@ -479,8 +468,8 @@ def add_optimized_grid(image, width, height, scaling_factor, mpp):
         logging.warning("\u26A0\uFE0F mpp is invalid; skipping grid overlay.")
         return image
 
-    grid_size_pixels = int(grid_size_microns / mpp)
-    grid_size_pixels = max(1, grid_size_pixels)  # avoid zero/negative step in range()
+    grid = GridLayout((height, width), mpp, grid_size_microns)
+    grid_size_pixels = grid.cell_size_pixels
 
     grid_color = (128, 128, 128)  # Gray
     thickness = 1
@@ -503,18 +492,16 @@ def add_optimized_grid(image, width, height, scaling_factor, mpp):
         font_thickness = 1
         label_color = (255, 255, 255)  # White
 
-        grid_num = 0
-        for y in range(0, height, grid_size_pixels):
-            for x in range(0, width, grid_size_pixels):
+        for row, y in enumerate(range(0, height, grid_size_pixels)):
+            for col, x in enumerate(range(0, width, grid_size_pixels)):
                 x_scaled = int(x * scaling_factor)
                 y_scaled = int(y * scaling_factor)
                 if x_scaled < target_width and y_scaled < target_height:
-                    label = str(grid_num)
+                    label = str(row * grid.columns + col)
                     cv2.putText(image, label, (x_scaled + 5, y_scaled + 20),
                                 cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), font_thickness + 1)
                     cv2.putText(image, label, (x_scaled + 5, y_scaled + 20),
                                 cv2.FONT_HERSHEY_SIMPLEX, font_scale, label_color, font_thickness)
-                    grid_num += 1
 
     return image
 
@@ -628,11 +615,8 @@ def add_optimized_tumor_overlay(image, tumour_mask_fullres, scaling_factor, mpp,
     target_px = int(target_shape[0]) * int(target_shape[1])
 
     # Downsample labelled tumour mask with IDs intact.
-    tumour_mask_vis = cv2.resize(
-        np.asarray(tumour_mask_fullres).astype(np.uint16, copy=False),
-        target_shape,
-        interpolation=cv2.INTER_NEAREST
-    )
+    from optimizations.label_projection import resize_tumor_labels
+    tumour_mask_vis = resize_tumor_labels(tumour_mask_fullres, *target_shape)
     tumour_binary_vis = ((tumour_mask_vis > 0).astype(np.uint8) * 255)
 
     # Log explicitly which mask is being handled
@@ -803,11 +787,8 @@ def add_tumor_distance_zones_overlay(image, tumour_mask_fullres, scaling_factor,
         )
         return None, {'reason': 'too_large', 'target_px': target_px, 'max_dt_px': max_dt_px}
 
-    tumour_mask_vis = cv2.resize(
-        (tumour_mask_fullres > 0).astype(np.uint8) * 255,
-        target_shape,
-        interpolation=cv2.INTER_NEAREST,
-    )
+    from optimizations.label_projection import resize_tumor_labels
+    tumour_mask_vis = (resize_tumor_labels(tumour_mask_fullres, *target_shape) > 0).astype(np.uint8) * 255
     if not np.any(tumour_mask_vis):
         logging.info("No tumor detected — skipping tumor-zone overlay")
         return None, {'reason': 'empty_tumour_mask'}
@@ -935,7 +916,13 @@ def _qupath_segments_intersect(a, b, c, d):
 
 
 def _qupath_ring_has_self_touch(coords):
-    """Detect self-intersections and non-adjacent self-touches in a closed ring."""
+    """Detect self-intersections while pruning disjoint pixel-contour segments.
+
+    OpenCV emits integer pixel vertices. A sweep of their segment bounds avoids
+    the exhaustive intersection tests for distant edges. Fractional coordinates
+    retain the original exhaustive predicate: its orientation tolerance can
+    classify almost-collinear segments differently from exact geometry.
+    """
     vertices = [(float(p[0]), float(p[1])) for p in coords[:-1]]
 
     seen = set()
@@ -945,6 +932,38 @@ def _qupath_ring_has_self_touch(coords):
         seen.add(vertex)
 
     segment_count = len(vertices)
+    if segment_count < 4:
+        return False
+
+    pixel_vertices = all(x.is_integer() and y.is_integer() for x, y in vertices)
+    if pixel_vertices:
+        xs, ys = zip(*vertices)
+        # Integer products and their difference remain exact in float64 within
+        # this span, so bounding-box rejection preserves the original predicate.
+        pixel_vertices = max(max(xs) - min(xs), max(ys) - min(ys)) <= 2 ** 26
+
+    if pixel_vertices:
+        segments = []
+        for i, a in enumerate(vertices):
+            b = vertices[(i + 1) % segment_count]
+            segments.append((
+                min(a[0], b[0]), max(a[0], b[0]),
+                min(a[1], b[1]), max(a[1], b[1]), i, a, b,
+            ))
+        segments.sort(key=lambda segment: segment[0])
+        active = []
+        for current in segments:
+            active = [segment for segment in active if segment[1] >= current[0]]
+            for previous in active:
+                if abs(previous[4] - current[4]) in (1, segment_count - 1):
+                    continue
+                if previous[3] < current[2] or current[3] < previous[2]:
+                    continue
+                if _qupath_segments_intersect(previous[5], previous[6], current[5], current[6]):
+                    return True
+            active.append(current)
+        return False
+
     for i in range(segment_count):
         a = vertices[i]
         b = vertices[(i + 1) % segment_count]
@@ -958,6 +977,22 @@ def _qupath_ring_has_self_touch(coords):
             if _qupath_segments_intersect(a, b, c, d):
                 return True
     return False
+
+
+@contextmanager
+def _qupath_output_stream(path):
+    """Replace the destination only after the streamed GeoJSON is complete."""
+    temporary = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=os.path.dirname(path) or ".",
+        prefix=".qupath-", suffix=".tmp", delete=False,
+    )
+    try:
+        with temporary as stream:
+            yield stream
+        os.replace(temporary.name, path)
+    finally:
+        if os.path.exists(temporary.name):
+            os.unlink(temporary.name)
 
 
 def _qupath_contour_to_ring(contour, row_offset, col_offset):
@@ -991,7 +1026,99 @@ def _qupath_contour_to_ring(contour, row_offset, col_offset):
     return ring, None
 
 
-def export_qupath_annotations(mask_areas, full_mask, output_dir, image_name, precomputed_properties=None):
+def _add_qupath_csv_measurements(properties, row):
+    """Keep numeric measurements and text metadata importable by QuPath."""
+    measurements = {}
+    metadata = {}
+    for column, value in row.items():
+        if value is None or (isinstance(value, str) and value == ''):
+            continue
+        if isinstance(value, (int, float, np.number)):
+            if np.isfinite(value):
+                measurements[column] = value.item() if isinstance(value, np.generic) else value
+        else:
+            metadata[column] = str(value)
+    if measurements:
+        properties['measurements'] = measurements
+    if metadata:
+        properties['metadata'] = metadata
+
+
+def iter_qupath_tumor_features(tumor_mask, full_shape, *, tumor_mask_source=None,
+                               tumor_mask_qc_status=None):
+    """Lazily yield one level-0 annotation per analysis-grid tumor instance."""
+    if tumor_mask is None or not np.any(tumor_mask):
+        return
+    from scipy.ndimage import find_objects
+    from distance_utils import tumor_instance_labels
+
+    labels = tumor_instance_labels(tumor_mask)
+    scale_x = float(full_shape[1]) / labels.shape[1]
+    scale_y = float(full_shape[0]) / labels.shape[0]
+    packed_color = 0xFF00B400 - (1 << 32)  # Opaque green in QuPath signed ARGB format.
+
+    for tumor_id, box in enumerate(find_objects(labels), start=1):
+        if box is None:
+            continue
+        min_row, min_col = box[0].start, box[1].start
+        binary = (labels[box] == tumor_id).astype(np.uint8)
+        contours, hierarchy = cv2.findContours(binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hierarchy is None:
+            continue
+        hierarchy = hierarchy[0]
+
+        def scaled_ring(contour):
+            ring, reason = _qupath_contour_to_ring(contour, min_row, min_col)
+            if ring is None:
+                logging.warning('QuPath Tumor T%d rejected a contour: %s', tumor_id, reason)
+                return None
+            return [[x * scale_x, y * scale_y] for x, y in ring]
+
+        polygons = []
+        for index, contour in enumerate(contours):
+            if hierarchy[index][3] != -1:
+                continue
+            exterior = scaled_ring(contour)
+            if exterior is None:
+                continue
+            rings = [exterior]
+            invalid_hole = False
+            child = int(hierarchy[index][2])
+            while child != -1:
+                hole = scaled_ring(contours[child])
+                if hole is not None:
+                    rings.append(hole)
+                else:
+                    invalid_hole = True
+                child = int(hierarchy[child][0])
+            if invalid_hole:
+                logging.warning('QuPath Tumor T%d skipped a polygon with an invalid hole', tumor_id)
+            else:
+                polygons.append(rings)
+        if not polygons:
+            logging.warning('QuPath Tumor T%d skipped: no valid tumor contours', tumor_id)
+            continue
+        properties = {
+            'objectType': 'annotation',
+            'name': f'Tumor_T{tumor_id}',
+            'classification': {'name': 'Tumor', 'colorRGB': packed_color},
+            'tumor_id': tumor_id,
+            'measurements': {'Tumour_ID': tumor_id},
+            'metadata': {
+                'Tumour_Mask_Source': tumor_mask_source or '',
+                'Tumour_Mask_QC_Status': tumor_mask_qc_status or '',
+            },
+        }
+        yield {
+            'type': 'Feature',
+            'geometry': ({'type': 'Polygon', 'coordinates': polygons[0]} if len(polygons) == 1
+                         else {'type': 'MultiPolygon', 'coordinates': polygons}),
+            'properties': properties,
+        }
+
+
+def export_qupath_annotations(mask_areas, full_mask, output_dir, image_name, precomputed_properties=None,
+                              *, measurement_rows=None, tumor_features=None, include_tumor=False):
     """Export adipocyte annotations in QuPath-compatible GeoJSON format.
 
     Defensive: respect the global config flags controlling QuPath GeoJSON export
@@ -1004,6 +1131,9 @@ def export_qupath_annotations(mask_areas, full_mask, output_dir, image_name, pre
         image_name: Base name for output file
         precomputed_properties: Optional pre-computed properties dict to avoid regionprops scan
                                {id: {'centroid_x': float, 'centroid_y': float, 'area': int, 'bbox': tuple}}
+        measurement_rows: CSV rows indexed by adipocyte ID, as returned by export_results_csv.
+        tumor_features: Optional iterable of separate tumor annotation features.
+        include_tumor: Explicit opt-in to consume tumor_features; defaults to False.
     """
     # Defensive guard: respect config flags
     if not (
@@ -1017,7 +1147,9 @@ def export_qupath_annotations(mask_areas, full_mask, output_dir, image_name, pre
 
     try:
         # Use pre-computed properties if available (memory-efficient path)
-        if precomputed_properties is not None and len(precomputed_properties) > 0:
+        if not mask_areas:
+            prop_iter = ()
+        elif precomputed_properties is not None and len(precomputed_properties) > 0:
             logging.info("\uD83E\uDDE0 Using pre-computed properties for QuPath export")
             props = None  # Not using regionprops
             prop_iter = precomputed_properties.items()
@@ -1035,102 +1167,119 @@ def export_qupath_annotations(mask_areas, full_mask, output_dir, image_name, pre
                 for p in props
             )
         
-        geojson_data = {"type": "FeatureCollection", "features": []}
+        feature_count = 0
+        tumor_feature_count = 0
+        seen_labels = set()
         skipped_adipocyte_reasons = {}
-        invalid_contour_reasons = []
+        invalid_contour_count = 0
         area_mismatch_labels = []
 
-        for label, prop_dict in prop_iter:
-            if label in mask_areas:
-                from skimage import filters
+        qupath_path = os.path.join(output_dir, f"{image_name}_qupath_annotations.geojson")
+        with _qupath_output_stream(qupath_path) as stream:
+            stream.write('{"type":"FeatureCollection","features":[')
+            for label, prop_dict in prop_iter:
+                if label in mask_areas:
+                    seen_labels.add(label)
+                    from skimage import filters
 
-                min_row, min_col, max_row, max_col = prop_dict['bbox']
-                pad = 2
-                padded_min_row = max(0, min_row - pad)
-                padded_min_col = max(0, min_col - pad)
-                padded_max_row = min(full_mask.shape[0], max_row + pad)
-                padded_max_col = min(full_mask.shape[1], max_col + pad)
+                    min_row, min_col, max_row, max_col = prop_dict['bbox']
+                    pad = 2
+                    padded_min_row = max(0, min_row - pad)
+                    padded_min_col = max(0, min_col - pad)
+                    padded_max_row = min(full_mask.shape[0], max_row + pad)
+                    padded_max_col = min(full_mask.shape[1], max_col + pad)
 
-                mask_region = full_mask[padded_min_row:padded_max_row, padded_min_col:padded_max_col]
-                adipocyte_mask = (mask_region == label).astype(np.uint8)
-                if np.sum(adipocyte_mask) == 0:
-                    skipped_adipocyte_reasons[int(label)] = "empty mask region"
-                    continue
-
-                if adipocyte_mask.shape[0] > 5 and adipocyte_mask.shape[1] > 5:
-                    adipocyte_mask_smooth = filters.gaussian(adipocyte_mask.astype(float), sigma=0.5)
-                    adipocyte_mask = (adipocyte_mask_smooth > 0.5).astype(np.uint8)
-
-                contours_cv, _ = cv2.findContours(adipocyte_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                if len(contours_cv) == 0:
-                    skipped_adipocyte_reasons[int(label)] = "no contours"
-                    continue
-
-                valid_parts = []
-                contour_skip_reasons = []
-                contours_cv = sorted(contours_cv, key=cv2.contourArea, reverse=True)
-                for contour in contours_cv:
-                    epsilon = 0.002 * cv2.arcLength(contour, True)
-                    epsilon = max(epsilon, 0.5)
-                    epsilon = min(epsilon, 2.0)
-                    simplified_contour = cv2.approxPolyDP(contour, epsilon, True)
-                    qupath_coords, skip_reason = _qupath_contour_to_ring(
-                        simplified_contour,
-                        padded_min_row,
-                        padded_min_col,
-                    )
-                    if qupath_coords is None:
-                        contour_skip_reasons.append(skip_reason)
-                        invalid_contour_reasons.append((int(label), skip_reason))
+                    mask_region = full_mask[padded_min_row:padded_max_row, padded_min_col:padded_max_col]
+                    adipocyte_mask = (mask_region == label).astype(np.uint8)
+                    if np.sum(adipocyte_mask) == 0:
+                        skipped_adipocyte_reasons[int(label)] = "empty mask region"
                         continue
-                    valid_parts.append({
-                        "coords": qupath_coords,
-                        "area": _qupath_ring_area(qupath_coords),
-                    })
 
-                if not valid_parts:
-                    unique_reasons = sorted(set(contour_skip_reasons))
-                    skipped_adipocyte_reasons[int(label)] = (
-                        ", ".join(unique_reasons) if unique_reasons else "invalid contours"
-                    )
-                    continue
+                    if adipocyte_mask.shape[0] > 5 and adipocyte_mask.shape[1] > 5:
+                        adipocyte_mask_smooth = filters.gaussian(adipocyte_mask.astype(float), sigma=0.5)
+                        adipocyte_mask = (adipocyte_mask_smooth > 0.5).astype(np.uint8)
 
-                area_pixels = float(mask_areas[label])
-                exported_area = sum(part["area"] for part in valid_parts)
-                if area_pixels > 0 and exported_area < area_pixels * 0.5:
-                    area_mismatch_labels.append((int(label), exported_area / area_pixels))
+                    contours_cv, _ = cv2.findContours(adipocyte_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    if len(contours_cv) == 0:
+                        skipped_adipocyte_reasons[int(label)] = "no contours"
+                        continue
 
-                part_count = len(valid_parts)
-                for part_index, part in enumerate(valid_parts, start=1):
-                    name = f"Adipocyte_{label}"
+                    valid_parts = []
+                    contour_skip_reasons = []
+                    contours_cv = sorted(contours_cv, key=cv2.contourArea, reverse=True)
+                    for contour in contours_cv:
+                        epsilon = 0.002 * cv2.arcLength(contour, True)
+                        epsilon = max(epsilon, 0.5)
+                        epsilon = min(epsilon, 2.0)
+                        simplified_contour = cv2.approxPolyDP(contour, epsilon, True)
+                        qupath_coords, skip_reason = _qupath_contour_to_ring(
+                            simplified_contour,
+                            padded_min_row,
+                            padded_min_col,
+                        )
+                        if qupath_coords is None:
+                            contour_skip_reasons.append(skip_reason)
+                            invalid_contour_count += 1
+                            continue
+                        valid_parts.append({
+                            "coords": qupath_coords,
+                            "area": _qupath_ring_area(qupath_coords),
+                        })
+
+                    if not valid_parts:
+                        unique_reasons = sorted(set(contour_skip_reasons))
+                        skipped_adipocyte_reasons[int(label)] = (
+                            ", ".join(unique_reasons) if unique_reasons else "invalid contours"
+                        )
+                        continue
+
+                    area_pixels = float(mask_areas[label])
+                    exported_area = sum(part["area"] for part in valid_parts)
+                    if area_pixels > 0 and exported_area < area_pixels * 0.5:
+                        area_mismatch_labels.append((int(label), exported_area / area_pixels))
+
                     properties = {
-                        "name": name,
+                        "name": f"Adipocyte_{label}",
                         "objectType": "annotation",
-                        "classification": {"name": "Adipocyte", "colorRGB": -65536},
+                        "classification": {"name": getattr(config, 'QUPATH_ANNOTATION_CLASS', 'Adipocyte'),
+                                           "colorRGB": -65536},
                         "area_pixels": int(mask_areas[label]),
                         "centroid_x": float(prop_dict['centroid_x']),
                         "centroid_y": float(prop_dict['centroid_y']),
                         "adipocyte_id": int(label)
                     }
-                    if part_count > 1:
-                        name = f"{name}_part_{part_index}"
-                        properties["name"] = name
-                        properties["part_index"] = part_index
-                        properties["part_count"] = part_count
-
+                    if measurement_rows is not None and getattr(config, 'INCLUDE_MEASUREMENTS_IN_QUPATH', True):
+                        _add_qupath_csv_measurements(properties, measurement_rows.get(label, {}))
+                    polygons = [[part['coords']] for part in valid_parts]
                     feature = {
                         "type": "Feature",
-                        "geometry": {"type": "Polygon", "coordinates": [part["coords"]]},
+                        "geometry": ({"type": "Polygon", "coordinates": polygons[0]} if len(polygons) == 1
+                                     else {"type": "MultiPolygon", "coordinates": polygons}),
                         "properties": properties
                     }
-                    geojson_data["features"].append(feature)
-
-        qupath_path = os.path.join(output_dir, f"{image_name}_qupath_annotations.geojson")
-        with open(qupath_path, 'w', encoding='utf-8') as f:
-            json.dump(geojson_data, f, indent=2)
+                    if feature_count:
+                        stream.write(",")
+                    stream.write(json.dumps(feature, separators=(",", ":"), allow_nan=False))
+                    feature_count += 1
+            for label in mask_areas:
+                if label not in seen_labels:
+                    skipped_adipocyte_reasons[int(label)] = 'missing mask properties'
+            if include_tumor and tumor_features is not None:
+                for feature in tumor_features:
+                    if feature_count or tumor_feature_count:
+                        stream.write(',')
+                    stream.write(json.dumps(feature, separators=(',', ':'), allow_nan=False))
+                    tumor_feature_count += 1
+            stream.write(']')
+            if skipped_adipocyte_reasons:
+                stream.write(',"adifind_export":')
+                stream.write(json.dumps({'skipped_adipocytes': skipped_adipocyte_reasons}, separators=(',', ':')))
+            stream.write('}')
 
         logging.info(f"\u2705 QuPath GeoJSON exported: {qupath_path}")
-        logging.info(f"\uD83D\uDCCA Exported {len(geojson_data['features'])} adipocyte annotations to GeoJSON")
+        logging.info(f"\uD83D\uDCCA Exported {feature_count} adipocyte annotations to GeoJSON")
+        if include_tumor:
+            logging.info('Exported %d separate tumor annotations to GeoJSON', tumor_feature_count)
         if skipped_adipocyte_reasons:
             skipped_adipocyte_ids = sorted(skipped_adipocyte_reasons)
             preview = skipped_adipocyte_ids[:20]
@@ -1144,10 +1293,10 @@ def export_qupath_annotations(mask_areas, full_mask, output_dir, image_name, pre
             )
             reason_preview = {label: skipped_adipocyte_reasons[label] for label in preview}
             logging.warning("QuPath GeoJSON skip reasons: %s%s", reason_preview, suffix)
-        if invalid_contour_reasons:
+        if invalid_contour_count:
             logging.debug(
                 "QuPath GeoJSON rejected %d contour parts during validation",
-                len(invalid_contour_reasons),
+                invalid_contour_count,
             )
         if area_mismatch_labels:
             preview = [(label, round(ratio, 3)) for label, ratio in area_mismatch_labels[:20]]
@@ -1223,8 +1372,14 @@ def export_results_csv(
     precomputed_properties=None,
     mpp=None,
     adipocyte_closest_tumor_ids=None,
+    tumor_mask_source=None,
+    tumor_mask_qc_status=None,
+    signed_tumor_edge_distances=None,
 ):
     """Export adipocyte detection results to CSV format.
+
+    Returns the written measurement rows indexed by adipocyte ID for reuse by
+    the QuPath exporter, without recomputing measurements.
     
     Args:
         mask_areas: Dict mapping adipocyte IDs to their areas
@@ -1236,6 +1391,11 @@ def export_results_csv(
                                {id: {'centroid_x': float, 'centroid_y': float, 'area': int, 'bbox': tuple}}
         mpp: Microns per pixel value from slide metadata. If None, falls back to config.DEFAULT_MPP
         adipocyte_closest_tumor_ids: Optional dict mapping adipocyte IDs to nearest tumour IDs
+        tumor_mask_source: Provenance label for the tumour mask used by distance analysis
+        tumor_mask_qc_status: Review/QC status associated with the tumour mask
+        signed_tumor_edge_distances: Signed adipocyte-edge clearance; negative inside,
+                                    positive outside, zero touching/crossing the edge.
+                                    None values are exported as blank measurements.
     """
     # Use actual MPP from slide metadata, fallback to config default
     if mpp is None:
@@ -1247,23 +1407,8 @@ def export_results_csv(
     try:
         # Grid ID mapping (match add_optimized_grid numbering: row-major by grid cell)
         grid_size_microns = getattr(config, 'GRID_CELL_SIZE_MICRONS', 1100)
-        grid_size_pixels = max(1, int(grid_size_microns / mpp))
-        mask_h, mask_w = full_mask.shape[:2]
-        num_cols = max(1, (mask_w + grid_size_pixels - 1) // grid_size_pixels)
-        num_rows = max(1, (mask_h + grid_size_pixels - 1) // grid_size_pixels)
-
-        def _grid_id_for_centroid(cx, cy):
-            col = int(cx // grid_size_pixels)
-            row = int(cy // grid_size_pixels)
-            if col < 0:
-                col = 0
-            elif col >= num_cols:
-                col = num_cols - 1
-            if row < 0:
-                row = 0
-            elif row >= num_rows:
-                row = num_rows - 1
-            return int(row * num_cols + col)
+        grid = GridLayout(full_mask.shape[:2], mpp, grid_size_microns)
+        _grid_id_for_centroid = grid.id_for_coordinates
 
         csv_data = []
 
@@ -1281,7 +1426,13 @@ def export_results_csv(
                     closest_id = 0
                 if closest_id > 0:
                     return closest_id
-            return 1
+            return ''
+
+        def _add_signed_edge_column(row, adipocyte_id):
+            if signed_tumor_edge_distances is not None:
+                value = signed_tumor_edge_distances.get(adipocyte_id)
+                row['Signed_Distance_To_Tumour_Edge'] = (
+                    value if value is not None and np.isfinite(value) else '')
 
         extended_properties_requested = bool(getattr(config, 'CALCULATE_EXTENDED_PROPERTIES', False))
         extended_properties_written = False
@@ -1308,6 +1459,10 @@ def export_results_csv(
                     'MPP_Used': mpp,
                 }
 
+                if tumor_mask_source is not None:
+                    row['Tumour_Mask_Source'] = tumor_mask_source
+                    row['Tumour_Mask_QC_Status'] = tumor_mask_qc_status or ''
+
                 if has_valid_tumor_distances and adipocyte_distances and aid in adipocyte_distances:
                     dist_value = adipocyte_distances[aid]
                     if dist_value is not None and dist_value >= 0:
@@ -1319,6 +1474,8 @@ def export_results_csv(
                             row['Distance_Bin'] = 'Medium'
                         else:
                             row['Distance_Bin'] = 'Far'
+
+                _add_signed_edge_column(row, aid)
 
                 if extended_properties_requested:
                     if 'bbox' in props:
@@ -1355,6 +1512,10 @@ def export_results_csv(
                         'MPP_Used': mpp,
                     }
 
+                    if tumor_mask_source is not None:
+                        row['Tumour_Mask_Source'] = tumor_mask_source
+                        row['Tumour_Mask_QC_Status'] = tumor_mask_qc_status or ''
+
                     if has_valid_tumor_distances and adipocyte_distances and prop.label in adipocyte_distances:
                         dist_value = adipocyte_distances[prop.label]
                         if dist_value is not None and dist_value >= 0:
@@ -1366,6 +1527,8 @@ def export_results_csv(
                                 row['Distance_Bin'] = 'Medium'
                             else:
                                 row['Distance_Bin'] = 'Far'
+
+                    _add_signed_edge_column(row, prop.label)
 
                     if extended_properties_requested:
                         row.update({
@@ -1418,10 +1581,19 @@ def export_results_csv(
                 'total_area_um2': float(np.sum(areas_um2)),
                 'extended_properties_enabled': bool(extended_properties_requested)
             }
+            if tumor_mask_source is not None:
+                summary_stats['tumor_mask_source'] = tumor_mask_source
+                summary_stats['tumor_mask_qc_status'] = tumor_mask_qc_status or ''
+            if signed_tumor_edge_distances is not None:
+                summary_stats['signed_tumor_distance_definition'] = 'minimum_adipocyte_edge_to_mask_boundary'
+                summary_stats['signed_tumor_distance_sign'] = 'negative_inside_positive_outside_zero_boundary'
+                summary_stats['signed_tumor_distance_missing'] = 'blank'
             summary_path = os.path.join(output_dir, f"{image_name}_summary_stats.json")
             with open(summary_path, 'w', encoding='utf-8') as f:
                 json.dump(summary_stats, f, indent=2)
             logging.info(f"\u2705 Summary statistics saved: {summary_path}")
+
+        return {int(row['Adipocyte_ID']): row for row in csv_data}
 
     except Exception as e:
         logging.exception(f"Error exporting CSV results: {e}")
@@ -1581,6 +1753,7 @@ __all__ = [
     'annotate_image_with_adipocytes',
     'create_heatmap_visualization',
     'export_qupath_annotations',
+    'iter_qupath_tumor_features',
     'export_results_csv',
     'stitch_postprocessed_windows',
     'save_mask_visualization',

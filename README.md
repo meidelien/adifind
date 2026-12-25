@@ -5,7 +5,7 @@
 ### Automated Adipocyte Detection for Whole-Slide Images
 
 [![Python](https://img.shields.io/badge/Python-3.11-blue.svg)](https://www.python.org/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-%3C2.16-ee4c2c.svg)](https://pytorch.org/)
 [![Detectron2](https://img.shields.io/badge/Detectron2-0.6+-blue.svg)](https://github.com/facebookresearch/detectron2)
 [![Hugging Face](https://img.shields.io/badge/HuggingFace-AdiFind-blue?logo=huggingface)](https://huggingface.co/letarg/adifind)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -18,6 +18,27 @@
 ---
 
 AdiFind provides automated adipocyte detection and measurement in whole-slide histology images. AdiFind uses customized Detectron2-based models for instance segmentation, tissue-guided window selection, optional tumor distance analysis, ROI-restricted processing, and QuPath-ready exports so you can move from whole-slide context to per-cell measurements without a manual annotation workflow.
+
+## Latest release: 1.0.1
+
+This update adds manual tumor-boundary workflows, improves processing of large
+slides, and makes adipocyte recovery at internal tile seams more reliable.
+The seam-recovery change can alter masks, measurements, counts, and cell IDs
+compared with earlier versions. See the [1.0.1 release notes](CHANGELOG.md)
+for details and the option to use the previous seam behavior.
+
+Adipocyte analysis now defaults to centered recovery at internal tile seams.
+Incomplete edge views are excluded before NMS/stitching; one additional inference
+pass recovers matching complete cells. Areas, centroids and bounding boxes come
+from the final uint32 raster, including on large slides, so overlapping views are
+not counted twice. Unrecovered fragments remain excluded and are reported in
+`tile_edge_report.json`. This deliberately changes some historical masks, areas,
+counts and IDs. Physical slide borders and general segmentation errors remain
+separate review questions. See [tile-seam recovery](documentation/tile-seam-recovery.md)
+for validation, limits and the explicit `--tile_edge_policy legacy` option.
+
+> **Models:** Standard wheels include all three checkpoints (about 2.4 GiB). Building a wheel from source downloads them automatically. The provided installers and container builds prepare models automatically; editable installs can use `adifind-download-models`.
+
 
 <p align="center">
   <img src="media/Asset%2029@4x.png" alt="Annotated whole-slide AdiFind output with tumor context, adipose tissue labels, and distance-to-tumor overlay." width="960"/>
@@ -35,6 +56,36 @@ What AdiFind produces:
 - summary JSON files for downstream analysis and reproducibility
 
 
+
+## Bounded-memory label storage
+
+Final-raster analyses default to lossless compressed label tiles for slides over
+500 million pixels on systems with less than 128 GiB of RAM. If RAM detection is
+unavailable, large slides default to compact storage. `--label_storage compact`
+selects this backend explicitly, and `--label_cache_mb 64` sets its decoded tile
+cache. The cache excludes model/inference buffers, output images, SQLite's small
+page cache and filesystem
+caches, so it is not a limit on total process RAM. Labels retain full-resolution
+`uint32` IDs, thresholds, coordinates and final-raster measurements.
+
+The annotation renderer samples the output grid without casting the complete
+slide mask first. Large tumour overlays retain exact lazy nearest-neighbour
+projections instead of expanding a second full-slide array. Compact storage
+uses temporary SQLite/zlib scratch in the analysis output directory and removes
+it after the analysis. Scratch is not a
+resumable checkpoint; its size and I/O depend on slide content. Storage errors
+abort compact analyses rather than silently dropping windows.
+
+Other slides use existing dense or low-memory storage under `auto`.
+`--label_storage memory` selects the dense backend. `--memmap_mask` or
+`--label_storage memmap` selects the existing memory-mapped backend. Explicit
+compact storage requires
+`recover_internal` or `exclude_internal`; legacy summed-detection analysis
+retains its existing dense/memmap path. This change does not parallelize GPU
+forward calls or tile-edge recovery, and it does not change output enablement.
+
+See [implementation and validation](documentation/compact-label-memory.md) for
+the tested scope, remaining limits and benchmark results.
 
 ## QuPath Integration
 
@@ -112,7 +163,7 @@ If you use AdiFind in your research/work, please cite:
 ```bibtex
 @article{adifind2026,
   title = {Computer vision quantification of tumour-adipocyte architecture across obesity-associated cancers reveals a prognostic association in breast cancer},
-  author = {Lien, Martin Eide and Hartel, Gunter and Tran, Khoa A and Waddell, Nicola, Brownrigg, Sunniva S, Bouttle, Kelsie and O'Mara, Tracy and Halberg, Nils},
+  author = {Lien, Martin Eide and Hartel, Gunter and Tran, Khoa A and Waddell, Nicola and Brownrigg, Sunniva S and Bouttle, Kelsie and O'Mara, Tracy and Halberg, Nils},
   journal = {npj Precision Oncology},
   year = {2026},
   url = {https://github.com/meidelien/adifind}

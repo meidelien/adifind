@@ -8,12 +8,12 @@ mask operations, image preprocessing, and label management.
 """
 
 import logging
+import threading
 import numpy as np
 
 try:
     import cupy as cp
     import cupyx.scipy.ndimage as cp_ndimage
-    import torch
     CUPY_AVAILABLE = True
 except ImportError:
     CUPY_AVAILABLE = False
@@ -951,44 +951,116 @@ def process_gpu_batch_arrays(arrays_list, operation='sum'):
     return gpu_ops.gpu_batch_array_operations(arrays_list, operation)
 
 
-def gpu_sobel_preprocessing(window_np, apply_bilateral=False):
-    """
-    GPU-accelerated Sobel preprocessing that exactly matches cv2.Sobel behavior.
-    Replicates the exact preprocessing pipeline used for model training.
-    
-    Args:
-        window_np: Input image as numpy array (RGB format)
-        apply_bilateral: Whether to apply bilateral filtering after Sobel
-        
-    Returns:
-        Processed image array matching cv2.Sobel output exactly
-    """
-    try:
-        import cupy as cp
-        
-        # For now, prioritize accuracy over GPU acceleration for Sobel preprocessing
-        # The exact cv2.Sobel behavior is critical for inference accuracy
-        # Future optimization: implement exact GPU kernel matching cv2.Sobel
-        raise Exception("Using CPU fallback for guaranteed accuracy")
-        
-    except Exception:
-        # CPU fallback with exact original implementation
-        import cv2
-        
-        window_cv = cv2.cvtColor(window_np, cv2.COLOR_RGB2BGR)
-        window_cv = window_cv.astype(np.float32)
+# Serialize preprocessing allocations across window workers. Keep CuPy's pool warm
+# instead of flushing it per tile; only one tile's temporary arrays are live here.
+_PREPROCESSING_LOCK = threading.Lock()
+_PREPROCESSING_FAILURES = {}
+
+
+def _finish_window_preprocessing(image, apply_sobel, apply_bilateral):
+    """Retain OpenCV's exact bilateral operation, including its channel order."""
+    import cv2
+
+    if apply_bilateral:
+        if apply_sobel:
+            image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        image = cv2.bilateralFilter(image, 20, 20, 20)
+        if apply_sobel:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    return np.ascontiguousarray(image)
+
+
+def cpu_window_preprocessing(image, *, apply_inversion=True, apply_sobel=True,
+                             apply_bilateral=False):
+    """Original model preprocessing; also the reference for GPU parity checks."""
+    import cv2
+
+    result = 255 - image if apply_inversion else image.copy()
+    if apply_sobel:
+        window_cv = cv2.cvtColor(result, cv2.COLOR_RGB2BGR).astype(np.float32)
         sobelx = cv2.Sobel(window_cv, cv2.CV_64F, 1, 0, ksize=3)
         sobely = cv2.Sobel(window_cv, cv2.CV_64F, 0, 1, ksize=3)
-        sobel_magnitude = np.sqrt(sobelx ** 2 + sobely ** 2)
-        sobel_magnitude = np.uint8(sobel_magnitude)
-        
-        if apply_bilateral:
-            window_cv = cv2.bilateralFilter(sobel_magnitude, 20, 20, 20)
-        else:
-            window_cv = sobel_magnitude
-            
-        result = cv2.cvtColor(window_cv, cv2.COLOR_BGR2RGB)
-        return result
+        # Training uses truncation and wraparound, NOT clipping at 255.
+        magnitude = np.uint8(np.sqrt(sobelx ** 2 + sobely ** 2))
+        result = cv2.cvtColor(magnitude, cv2.COLOR_BGR2RGB)
+    return _finish_window_preprocessing(result, apply_sobel, apply_bilateral)
+
+
+def _gpu_window_filters(image, apply_inversion, apply_sobel):
+    """Run inside the selected device and lock; release arrays before unlocking."""
+    image_gpu = cp.asarray(np.ascontiguousarray(image))
+    if apply_inversion:
+        cp.subtract(255, image_gpu, out=image_gpu)
+    if apply_sobel:
+        if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
+            raise ValueError("GPU Sobel requires an H x W x 3 uint8 RGB window")
+        # A singleton channel axis prevents mixing RGB channels. Convolution
+        # reverses each derivative's sign relative to OpenCV; magnitude is equal.
+        kernel_x = cp.asarray([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=cp.float64)
+        kernel_y = cp.asarray([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=cp.float64)
+        # 'mirror' is OpenCV BORDER_REFLECT_101, including singleton dimensions.
+        grad_x = cp_ndimage.convolve(image_gpu, kernel_x[:, :, None],
+                                    output=cp.float64, mode='mirror')
+        grad_y = cp_ndimage.convolve(image_gpu, kernel_y[:, :, None],
+                                    output=cp.float64, mode='mirror')
+        # Integer gradients and their squares are exactly representable. Keep
+        # float64 through sqrt to match the CPU, reusing the gradient buffers.
+        cp.square(grad_x, out=grad_x)
+        cp.square(grad_y, out=grad_y)
+        cp.add(grad_x, grad_y, out=grad_x)
+        cp.sqrt(grad_x, out=grad_x)
+        # Convert via an in-range integer type, then wrap modulo 256 explicitly
+        # via integer narrowing (float-to-uint8 overflow is backend dependent).
+        image_gpu = grad_x.astype(cp.uint16).astype(cp.uint8)
+    return cp.asnumpy(image_gpu)
+
+
+def gpu_window_preprocessing(image, *, apply_inversion=True, apply_sobel=True,
+                             apply_bilateral=False, device_id=None, require_gpu=False):
+    """Pixel-exact WSI preprocessing with one upload and one download per window.
+
+    Bilateral filtering remains on the CPU. A failed GPU backend is disabled for
+    that device and logged once; require_gpu=True always attempts GPU execution
+    and raises on failure, so a self-test cannot pass through CPU fallback.
+    """
+    if not (apply_inversion or apply_sobel):
+        return cpu_window_preprocessing(image, apply_inversion=False, apply_sobel=False,
+                                        apply_bilateral=apply_bilateral)
+
+    result = None
+    with _PREPROCESSING_LOCK:
+        selected_device = device_id
+        try:
+            if not CUPY_AVAILABLE:
+                raise RuntimeError("CuPy is not installed or could not be imported")
+            if selected_device is None:
+                selected_device = cp.cuda.runtime.getDevice()
+            if require_gpu or selected_device not in _PREPROCESSING_FAILURES:
+                # CUDA's current device is thread-local: every worker must enter
+                # this context, including when --gpu_id selects a nonzero GPU.
+                with cp.cuda.Device(selected_device):
+                    result = _gpu_window_filters(image, apply_inversion, apply_sobel)
+        except Exception as exc:
+            if require_gpu:
+                raise RuntimeError(f"GPU window preprocessing failed: {exc}") from exc
+            if selected_device not in _PREPROCESSING_FAILURES:
+                _PREPROCESSING_FAILURES[selected_device] = str(exc)
+                logging.warning("GPU window preprocessing unavailable on device %s; "
+                                "using exact CPU preprocessing: %s", selected_device, exc)
+
+    if result is None:
+        return cpu_window_preprocessing(image, apply_inversion=apply_inversion,
+                                        apply_sobel=apply_sobel,
+                                        apply_bilateral=apply_bilateral)
+    return _finish_window_preprocessing(result, apply_sobel, apply_bilateral)
+
+
+def gpu_sobel_preprocessing(window_np, apply_bilateral=False, *, device_id=None,
+                            require_gpu=False):
+    """Per-channel Sobel matching the original OpenCV model preprocessing."""
+    return gpu_window_preprocessing(window_np, apply_inversion=False, apply_sobel=True,
+                                    apply_bilateral=apply_bilateral, device_id=device_id,
+                                    require_gpu=require_gpu)
 
 
 def gpu_bilateral_filter_approximation(image, d=20, sigma_color=20, sigma_space=20):
@@ -1026,6 +1098,8 @@ def gpu_bilateral_filter_approximation(image, d=20, sigma_color=20, sigma_space=
 
 def _pytorch_sobel_fallback(image_tensor):
     """Standard PyTorch Sobel implementation."""
+    import torch
+
     # Sobel kernels
     sobel_x = torch.tensor([
         [-1, 0, 1],
@@ -1055,31 +1129,7 @@ def _pytorch_sobel_fallback(image_tensor):
     return magnitude
 
 
-def gpu_image_inversion(image):
-    """
-    GPU-accelerated image inversion (255 - image).
-    Simple and fast operation perfect for GPU acceleration.
-    
-    Args:
-        image: Input image as numpy array
-        
-    Returns:
-        Inverted image array
-    """
-    try:
-        import cupy as cp
-        
-        # Move to GPU
-        gpu_image = cp.asarray(image)
-        
-        # Perform inversion: 255 - image
-        inverted_gpu = 255 - gpu_image
-        
-        # Move back to CPU
-        result = cp.asnumpy(inverted_gpu)
-        
-        return result
-        
-    except Exception as e:
-        # CPU fallback
-        return 255 - image
+def gpu_image_inversion(image, *, device_id=None, require_gpu=False):
+    """GPU inversion (255 - image), with explicit device and strict probe support."""
+    return gpu_window_preprocessing(image, apply_inversion=True, apply_sobel=False,
+                                    device_id=device_id, require_gpu=require_gpu)

@@ -1,10 +1,16 @@
 [build-system]
-requires = ["setuptools>=61.0,<82", "wheel"]
+requires = [
+    "setuptools>=70.1,<82",
+    "wheel",
+    "huggingface-hub>=0.20.0",
+    "requests>=2.28.0",
+    "tqdm>=4.62.0",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "adifind"
-version = "16.0.0"
+version = "1.0.1"
 description = "Advanced Adipocyte Detection and Analysis in Whole Slide Images"
 readme = "README.md"
 license = {text = "MIT"}
@@ -65,23 +71,28 @@ dependencies = [
     "requests>=2.28.0",
     
     # Deep learning (PyTorch)
-    # Note: torch and torchvision should be installed separately
-    # with the appropriate CUDA version for your system
-    # See: https://pytorch.org/get-started/locally/
+    # Install torch and torchvision separately with the appropriate CUDA version.
+    # CI tests torch 2.3.0 with torchvision 0.18.0; torch 2.16 removed
+    # TorchScript APIs required by Detectron2/fvcore.
     
     # Note: detectron2 requires special installation
     # See: https://detectron2.readthedocs.io/en/latest/tutorials/install.html
 ]
 
 [project.optional-dependencies]
-# GPU acceleration with CuPy (install appropriate CUDA version)
+# Desktop, ROI and manual tumor editors; validated on Windows / Python 3.9.
+gui = [
+    "PySide6==6.9.3",
+]
+
+# CuPy 14 requires NumPy 2; this project requires NumPy <2.
 gpu = [
-    "cupy-cuda12x>=12.0.0",
+    "cupy-cuda12x>=12.0.0,<14",
 ]
 
 # Alternative CuPy for CUDA 11
 gpu-cuda11 = [
-    "cupy-cuda11x>=11.0.0",
+    "cupy-cuda11x>=11.0.0,<14",
 ]
 
 # Additional WSI format support
@@ -126,6 +137,7 @@ benchmarking = [
 [project.scripts]
 adifind = "main:main"
 adifind-curate = "result_processing.adifind_image_curation_tool:main"
+adifind-download-models = "model_downloader:download_all_models"
 
 [project.urls]
 Homepage = "https://github.com/meidelien/adifind"
@@ -135,6 +147,45 @@ Documentation = "https://github.com/meidelien/adifind#readme"
 
 [tool.setuptools]
 package-dir = {"" = "code"}
+py-modules = [
+    "accelerated_visualization",
+    "adifind",
+    "adifind_desktop",
+    "argument_parser",
+    "batch_processing",
+    "benchmark_cpu_gpu_comparison",
+    "benchmark_gpu_preprocessing",
+    "benchmark_label_finalization",
+    "check_batch_status",
+    "compare_tumor_tta",
+    "config",
+    "configuration_manager",
+    "core_processing",
+    "distance_utils",
+    "figure_export_policy",
+    "gpu_kernels",
+    "image_processing",
+    "legacy_compatibility",
+    "logging_utils",
+    "main",
+    "manual_tumor",
+    "model_downloader",
+    "model_registry",
+    "models",
+    "progress_utils",
+    "roi_guidance",
+    "spatial_grid",
+    "statistics_utils",
+    "system_utils",
+    "tile_edges",
+    "tissue_guided_processing",
+    "tumor_annotation_editor",
+    "tumor_colors",
+    "tumor_detection",
+    "tumor_tta",
+    "update_batch_stats",
+    "visualization",
+]
 
 [tool.setuptools.packages.find]
 where = ["code"]
@@ -182,7 +233,8 @@ warn_unused_configs = true
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-testpaths = ["code"]
+markers = ["cuda: requires a working CuPy installation and CUDA device"]
+testpaths = ["code", "tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"

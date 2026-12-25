@@ -7,7 +7,7 @@ Usage:
     from adifind import process_image
 """
 
-__version__ = "16.0.0"
+__version__ = "1.0.1"
 __author__ = "Martin Eide Lien"
 __description__ = "Advanced Adipocyte Detection in Whole Slide Images"
 
@@ -114,3 +114,7 @@ __all__ = [
     'SystemMonitor',
     'MemoryManager',
 ]
+
+
+if __name__ == '__main__':
+    main()

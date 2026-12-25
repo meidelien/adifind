@@ -11,6 +11,7 @@ Contains the core parallel processing pipeline and union-find operations.
 import os
 import gc
 import csv
+import json
 import time
 import logging
 import threading
@@ -34,15 +35,42 @@ from config import config
 from system_utils import monitor, memory_manager, flush_gpu_memory
 from image_processing import is_window_predominantly_black
 from progress_utils import ColorChangingTqdm
+from tile_edges import RecoveryPlan, TileEdgeRecoveryError, edge_flags, mask_spans, finalize_raster
 
 
 # ================================================================
 # MEMORY-MAPPED MASK UTILITIES
 # ================================================================
 
+def _total_system_ram_bytes():
+    """Return total system RAM, or None if detection is unavailable."""
+    try:
+        if os.name == 'nt':
+            import ctypes
+
+            installed_kib = ctypes.c_ulonglong()
+            read_physical_memory = ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory
+            if read_physical_memory(ctypes.byref(installed_kib)) and installed_kib.value:
+                return installed_kib.value * 1024
+        elif hasattr(os, 'sysconf'):
+            page_count = os.sysconf('SC_PHYS_PAGES')
+            page_size = os.sysconf('SC_PAGE_SIZE')
+            if page_count > 0 and page_size > 0:
+                return page_count * page_size
+    except (OSError, ValueError) as exc:
+        logging.debug('Could not detect system RAM using the OS: %s', exc)
+
+    if psutil is not None:
+        try:
+            return psutil.virtual_memory().total or None
+        except (OSError, RuntimeError) as exc:
+            logging.debug('Could not detect system RAM using psutil: %s', exc)
+    return None
+
+
 def create_mask_array(height, width, output_dir=None):
     """
-    Create a mask array, using memory-mapping if low-memory mode is enabled.
+    Allocate the slide label mask using the configured storage policy.
     
     Args:
         height: Mask height in pixels
@@ -51,10 +79,29 @@ def create_mask_array(height, width, output_dir=None):
         
     Returns:
         Tuple of (mask_array, cleanup_function)
-        - mask_array: numpy array (either in-memory or memory-mapped)
-        - cleanup_function: Function to call when done (removes temp file for memmap)
+        - mask_array: Dense, memory-mapped, or compact label storage
+        - cleanup_function: Function to release any temporary storage
     """
-    use_memmap = getattr(config, 'USE_MEMMAP_MASK', False)
+    storage = getattr(config, 'LABEL_STORAGE', 'auto')
+    use_memmap = storage == 'memmap' or (
+        storage == 'auto' and getattr(config, 'USE_MEMMAP_MASK', False))
+    tile_edge_policy = getattr(config, 'TILE_EDGE_POLICY', 'recover_internal')
+    compact = storage == 'compact'
+    if (storage == 'auto' and tile_edge_policy != 'legacy'
+            and height * width > config.COMPACT_LABEL_THRESHOLD_PIXELS):
+        total_ram_bytes = _total_system_ram_bytes()
+        compact = (total_ram_bytes is None
+                   or total_ram_bytes < config.COMPACT_LABEL_RAM_THRESHOLD_GIB * 1024 ** 3)
+    if compact:
+        if tile_edge_policy == 'legacy':
+            raise ValueError('Compact labels require a final-raster tile-edge policy; '
+                             'use memory or memmap storage with legacy policy')
+        from optimizations.compact_labels import CompactLabels
+        mask = CompactLabels((height, width), output_dir,
+                             cache_mb=getattr(config, 'LABEL_CACHE_MB', 64))
+        logging.info('Compact uint32 labels: %s pixels, %s MiB decoded cache',
+                     height * width, getattr(config, 'LABEL_CACHE_MB', 64))
+        return mask, mask.close
     
     if use_memmap:
         # Calculate expected size
@@ -264,55 +311,21 @@ def _prepare_window_arrays(window):
         return None, None
 
     raw_window_array = np.array(window)[:, :, :3]
-    window_np = raw_window_array.copy()
-    if config.APPLY_IMAGE_INVERSION:
-        if config.USE_GPU_PREPROCESSING:
-            from optimizations.gpu_acceleration import gpu_image_inversion
-            try:
-                window_np = gpu_image_inversion(window_np)
-            except Exception as e:
-                print(f"Warning: GPU inversion failed, using CPU fallback: {e}")
-                window_np = 255 - window_np
-        else:
-            window_np = 255 - window_np
+    from optimizations.gpu_acceleration import (
+        cpu_window_preprocessing, gpu_window_preprocessing,
+    )
 
-    if config.APPLY_SOBEL_FILTER:
-        if config.USE_GPU_PREPROCESSING:
-            from optimizations.gpu_acceleration import gpu_sobel_preprocessing
-            try:
-                window_array = gpu_sobel_preprocessing(
-                    window_np,
-                    apply_bilateral=config.APPLY_BILATERAL_FILTER,
-                )
-            except Exception as e:
-                print(f"Warning: GPU Sobel failed, using CPU fallback: {e}")
-                window_cv = cv2.cvtColor(window_np, cv2.COLOR_RGB2BGR)
-                window_cv = window_cv.astype(np.float32)
-                sobelx = cv2.Sobel(window_cv, cv2.CV_64F, 1, 0, ksize=3)
-                sobely = cv2.Sobel(window_cv, cv2.CV_64F, 0, 1, ksize=3)
-                sobel_magnitude = np.sqrt(sobelx ** 2 + sobely ** 2)
-                sobel_magnitude = np.uint8(sobel_magnitude)
-                if config.APPLY_BILATERAL_FILTER:
-                    window_cv = cv2.bilateralFilter(sobel_magnitude, 20, 20, 20)
-                else:
-                    window_cv = sobel_magnitude
-                window_array = cv2.cvtColor(window_cv, cv2.COLOR_BGR2RGB)
-        else:
-            window_cv = cv2.cvtColor(window_np, cv2.COLOR_RGB2BGR)
-            window_cv = window_cv.astype(np.float32)
-            sobelx = cv2.Sobel(window_cv, cv2.CV_64F, 1, 0, ksize=3)
-            sobely = cv2.Sobel(window_cv, cv2.CV_64F, 0, 1, ksize=3)
-            sobel_magnitude = np.sqrt(sobelx ** 2 + sobely ** 2)
-            sobel_magnitude = np.uint8(sobel_magnitude)
-            if config.APPLY_BILATERAL_FILTER:
-                window_cv = cv2.bilateralFilter(sobel_magnitude, 20, 20, 20)
-            else:
-                window_cv = sobel_magnitude
-            window_array = cv2.cvtColor(window_cv, cv2.COLOR_BGR2RGB)
+    options = dict(
+        apply_inversion=config.APPLY_IMAGE_INVERSION,
+        apply_sobel=config.APPLY_SOBEL_FILTER,
+        apply_bilateral=config.APPLY_BILATERAL_FILTER,
+    )
+    if config.USE_GPU_PREPROCESSING:
+        window_array = gpu_window_preprocessing(
+            raw_window_array, device_id=config.GPU_ID, **options,
+        )
     else:
-        if config.APPLY_BILATERAL_FILTER:
-            window_np = cv2.bilateralFilter(window_np, 20, 20, 20)
-        window_array = window_np[:, :, :3]
+        window_array = cpu_window_preprocessing(raw_window_array, **options)
 
     return window_array, raw_window_array
 
@@ -673,99 +686,30 @@ def apply_label_mapping_chunked(mask, mapping_dict):
 
 
 def apply_label_mapping_chunked_safe(mask, mapping_dict):
-    """
-    Memory-safe chunked label mapping that uses local lookup tables per chunk.
-    
-    When label IDs are extremely large (billions), creating a global lookup table
-    would require tens of GB of RAM. This function instead processes each chunk
-    with a local lookup table sized only to that chunk's max label.
-    
-    Args:
-        mask: Full-resolution label mask (modified in-place)
-        mapping_dict: Dict mapping old labels to new labels
-        
-    Returns:
-        Modified mask
-    """
-    if not mapping_dict:
-        return mask
-    
-    chunk_size = getattr(config, 'MASK_CHUNK_SIZE', 2048)
-    height = mask.shape[0]
-    
-    logging.info(f"\uD83D\uDD04 Safe chunked label mapping: {height} rows in chunks of {chunk_size}")
-    
-    for start_row in range(0, height, chunk_size):
-        end_row = min(start_row + chunk_size, height)
-        chunk = mask[start_row:end_row, :]
-        
-        # Get unique labels in this chunk
-        chunk_unique = np.unique(chunk)
-        chunk_max = chunk_unique.max() if len(chunk_unique) > 0 else 0
-        
-        if chunk_max > 0:
-            # Build local lookup table sized to this chunk's max
-            local_lookup = np.arange(chunk_max + 1, dtype=mask.dtype)
-            
-            # Apply only the mappings relevant to this chunk
-            for old_label in chunk_unique:
-                if old_label in mapping_dict:
-                    local_lookup[old_label] = mapping_dict[old_label]
-            
-            # Apply mapping to chunk
-            mask[start_row:end_row, :] = local_lookup[chunk]
-    
-    return mask
+    """Apply labels in place using a byte-bounded lookup, without unique scans."""
+    from optimizations.label_mapping import apply_label_mapping
+
+    return apply_label_mapping(
+        mask, mapping_dict, inplace=True,
+        max_working_bytes=int(getattr(config, 'LABEL_MAPPING_WORKING_MB', 64) * 1024 ** 2),
+    )
 
 
 def apply_label_mapping_inplace_chunked(mask, mapping_dict, chunk_size=None):
+    """Apply a simultaneous label map with bounded scratch space.
+
+    The legacy row limit can lower the byte budget; wide slides can no longer
+    implicitly request gigabytes of scratch space per chunk.
     """
-    Apply label mapping in-place using chunked processing.
-    This is the most memory-efficient method for gigapixel masks.
-    
-    Args:
-        mask: Full-resolution label mask (modified in-place)
-        mapping_dict: Dict mapping old labels to new labels
-        chunk_size: Number of rows per chunk (default from config)
-    """
-    if not mapping_dict:
-        return
-    
-    if chunk_size is None:
-        chunk_size = getattr(config, 'MASK_CHUNK_SIZE', 4096)
-    
-    height = mask.shape[0]
-    
-    # Check if global lookup table would be too large
-    max_label = max(max(mapping_dict.keys()), max(mapping_dict.values()))
-    lookup_size_gb = (max_label + 1) * 4 / (1024 ** 3)
-    
-    if lookup_size_gb > 1.0:
-        # Use local lookup tables per chunk
-        logging.info(f"\uD83D\uDD04 Safe inplace chunked mapping (max_label={max_label:,}, would need {lookup_size_gb:.1f}GB)")
-        for start_row in range(0, height, chunk_size):
-            end_row = min(start_row + chunk_size, height)
-            chunk = mask[start_row:end_row, :]
-            chunk_unique = np.unique(chunk)
-            chunk_max = chunk_unique.max() if len(chunk_unique) > 0 else 0
-            if chunk_max > 0:
-                local_lookup = np.arange(chunk_max + 1, dtype=mask.dtype)
-                for old_label in chunk_unique:
-                    if old_label in mapping_dict:
-                        local_lookup[old_label] = mapping_dict[old_label]
-                mask[start_row:end_row, :] = local_lookup[chunk]
-        return
-    
-    # Build lookup table once (small enough to fit in memory)
-    lookup = np.arange(max_label + 1, dtype=mask.dtype)
-    for old_label, new_label in mapping_dict.items():
-        lookup[old_label] = new_label
-    
-    # Process chunks in-place
-    for start_row in range(0, height, chunk_size):
-        end_row = min(start_row + chunk_size, height)
-        chunk = mask[start_row:end_row, :]
-        mask[start_row:end_row, :] = lookup[chunk]
+    from optimizations.label_mapping import apply_label_mapping
+
+    budget = int(getattr(config, 'LABEL_MAPPING_WORKING_MB', 64) * 1024 ** 2)
+    if chunk_size is not None:
+        if chunk_size < 1:
+            raise ValueError('chunk_size must be positive')
+        budget = min(budget, max(1024, int(chunk_size) * mask.shape[1] * 16))
+    apply_label_mapping(mask, mapping_dict, inplace=True, max_working_bytes=budget)
+
 
 
 def remove_invalid_labels_chunked(mask, valid_labels, chunk_size=None):
@@ -936,6 +880,7 @@ def inference_worker_batched(args, batch_manager):
         args: Tuple containing window processing arguments (including adipocyte_properties)
         batch_manager: BatchedInferenceManager instance
     """
+    edge_recovery = args[13] if len(args) > 13 else None
     (
         image_handler,
         x,
@@ -950,7 +895,7 @@ def inference_worker_batched(args, batch_manager):
         output_dir,
         lock,
         adipocyte_properties,  # For incremental property collection
-    ) = args
+    ) = args[:13]
 
     try:
         # Read window
@@ -973,9 +918,11 @@ def inference_worker_batched(args, batch_manager):
                 _process_inference_result(result_data, parent, full_mask, 
                                         adipocyte_counter, lock, output_dir,
                                         min_area_threshold_pixels, max_area_threshold_pixels,
-                                        adipocyte_properties)
+                                        adipocyte_properties, edge_recovery=edge_recovery)
 
     except Exception as e:
+        if isinstance(e, TileEdgeRecoveryError) or getattr(full_mask, 'is_compact', False):
+            raise
         # Check for memory-related errors
         error_message = str(e)
         if any(keyword in error_message.lower() for keyword in ['memory', 'out of memory', 'oom', 'cannot allocate', 'cannot read raw tile']):
@@ -994,7 +941,7 @@ def inference_worker_batched(args, batch_manager):
 
 def _process_inference_result(result_data, parent, full_mask, adipocyte_counter, lock, output_dir,
                             min_area_threshold_pixels, max_area_threshold_pixels,
-                            adipocyte_properties=None):
+                            adipocyte_properties=None, edge_recovery=None):
     """Process individual inference result from batch.
     
     Args:
@@ -1031,6 +978,22 @@ def _process_inference_result(result_data, parent, full_mask, adipocyte_counter,
     scores = instances.scores
     masks = instances.pred_masks
 
+    # Exclude whole incomplete views before they can suppress or overwrite a
+    # complete cell. Observe primary views only; recovery is a single pass.
+    policy = getattr(config, 'TILE_EDGE_POLICY', 'recover_internal')
+    if policy != 'legacy':
+        flags = edge_flags(boxes, masks, x, y, full_mask.shape)
+        if edge_recovery is not None and not result_data.get('tile_edge_recovery', False):
+            indices = torch.nonzero(flags & (scores > config.CONFIDENCE_THRESHOLD)).flatten()
+            if len(indices):
+                edge_recovery.observe(
+                    boxes[indices].detach().cpu().numpy(),
+                    masks[indices].detach().cpu().numpy(),
+                    scores[indices].detach().cpu().numpy(),
+                    np.ones(len(indices), dtype=bool), x, y, config.CONFIDENCE_THRESHOLD)
+        eligible = (~flags) & (scores > config.CONFIDENCE_THRESHOLD)
+        boxes, masks, scores = boxes[eligible], masks[eligible], scores[eligible]
+
     # Apply NMS
     keep_indices = nms(boxes, scores, iou_threshold=config.IOU_THRESHOLD)
     boxes = boxes[keep_indices]
@@ -1066,36 +1029,41 @@ def _process_inference_result(result_data, parent, full_mask, adipocyte_counter,
         if area < min_area_threshold_pixels or area > max_area_threshold_pixels:
             continue  # Discard this detection
 
+        compact_labels = getattr(full_mask, 'is_compact', False)
+        mask_coords = np.where(mask > 0) if compact_labels else None
         with lock:
             adipocyte_id = adipocyte_counter[0]
+            if adipocyte_id > np.iinfo(np.uint32).max:
+                raise TileEdgeRecoveryError('Too many instance labels for uint32')
             adipocyte_counter[0] += 1
 
-        # Get the region of full_mask corresponding to the current window
-        full_mask_region = full_mask[y_offset:y_offset+mask_height, x_offset:x_offset+mask_width]
-
-        # Check for overlapping labels
-        overlapping_labels = np.unique(full_mask_region[mask > 0])
-        for label in overlapping_labels:
-            if label == 0:
-                continue
-            existing_mask = (full_mask_region == label)
-            intersection = np.logical_and(mask > 0, existing_mask).sum()
-            union_area = np.logical_or(mask > 0, existing_mask).sum()
-            overlap_ratio = intersection / union_area
-            # Update the union-find structure
-            with lock:
+            # The entire read/merge/write is atomic across overlapping workers.
+            full_mask_region = full_mask[y_offset:y_offset+mask_height, x_offset:x_offset+mask_width]
+            overlapping_labels = np.unique(full_mask_region[mask > 0])
+            for label in overlapping_labels:
+                if label == 0:
+                    continue
+                existing_mask = (full_mask_region == label)
+                intersection = np.logical_and(mask > 0, existing_mask).sum()
+                union_area = np.logical_or(mask > 0, existing_mask).sum()
+                overlap_ratio = intersection / union_area
                 union(parent, adipocyte_id, label, overlap_ratio)
 
-        # Update full_mask_region with the new label
-        full_mask_region[mask > 0] = adipocyte_id
-
-        # Update the full_mask
-        full_mask[y_offset:y_offset+mask_height, x_offset:x_offset+mask_width] = full_mask_region
+            full_mask_region[mask > 0] = adipocyte_id
+            if compact_labels and len(mask_coords[0]):
+                # Compact slices are bounded copies, not NumPy writable views.
+                # Read the entire window for the unchanged overlap/union rule,
+                # but only dirty tiles intersecting the modified cell's bbox.
+                top, bottom = int(mask_coords[0].min()), int(mask_coords[0].max()) + 1
+                left, right = int(mask_coords[1].min()), int(mask_coords[1].max()) + 1
+                full_mask[y_offset+top:y_offset+bottom,
+                          x_offset+left:x_offset+right] = full_mask_region[top:bottom, left:right]
         
         # Collect properties incrementally if enabled
         if adipocyte_properties is not None:
             # Calculate centroid from mask
-            mask_coords = np.where(mask > 0)
+            if mask_coords is None:
+                mask_coords = np.where(mask > 0)
             if len(mask_coords[0]) > 0:
                 centroid_y = float(y_offset + np.mean(mask_coords[0]))
                 centroid_x = float(x_offset + np.mean(mask_coords[1]))
@@ -1126,6 +1094,7 @@ def inference_worker(args, predictor):
               parent, full_mask, output_dir, lock)
         predictor: Detectron2 predictor for adipocyte detection
     """
+    edge_recovery = args[13] if len(args) > 13 else None
     if len(args) == 12:
         (
             image_handler,
@@ -1157,7 +1126,7 @@ def inference_worker(args, predictor):
             output_dir,
             lock,
             adipocyte_properties,
-        ) = args
+        ) = args[:13]
 
     try:
         # Read and preprocess the window
@@ -1186,6 +1155,7 @@ def inference_worker(args, predictor):
             min_area_threshold_pixels,
             max_area_threshold_pixels,
             adipocyte_properties,
+            edge_recovery=edge_recovery,
         )
 
         torch.cuda.empty_cache()
@@ -1203,6 +1173,8 @@ def inference_worker(args, predictor):
             monitor.log_gpu_status(f"Processing window ({x}, {y})")
 
     except Exception as e:
+        if isinstance(e, TileEdgeRecoveryError) or getattr(full_mask, 'is_compact', False):
+            raise
         # Check for memory-related errors
         error_message = str(e)
         if any(keyword in error_message.lower() for keyword in ['memory', 'out of memory', 'oom', 'cannot allocate', 'cannot read raw tile']):
@@ -1225,6 +1197,65 @@ def inference_worker(args, predictor):
 # COMMON FINALIZATION PATH
 # ================================================================
 
+def _run_tile_edge_recovery(plan, image_handler, predictor, parent, full_mask,
+                            adipocyte_counter, lock, output_dir, minimum, maximum,
+                            adipocyte_properties, diagnostics):
+    """Infer centered views once, accepting only complete matching real masks."""
+    started = time.perf_counter()
+    requests = plan.ordered_requests()
+    report = {
+        'policy': plan.policy, 'excluded_detections': int(plan.excluded_views),
+        'clipped_views': int(plan.clipped_views), 'windows': len(requests),
+        'neural_images': 0, 'selected_complete_detections': 0, 'unmatched_views': 0,
+        'matching': 'maximum_actual_intersection_covers_at_least_half_clipped_view',
+        'passes': 1 if requests else 0,
+    }
+    for position, request in enumerate(requests, 1):
+        window = image_handler.read_region((request.x, request.y), 0,
+                                           (request.width, request.height)).convert('RGB')
+        prepared, raw_rgb = _prepare_window_arrays(window)
+        selected, unmatched = [], len(request.anchors)
+        if prepared is not None:
+            outputs = predictor([prepared])
+            report['neural_images'] += 1
+            instances = outputs[0]['instances']
+            if len(instances):
+                boxes, masks, scores = instances.pred_boxes.tensor, instances.pred_masks, instances.scores
+                incomplete = edge_flags(boxes, masks, request.x, request.y, full_mask.shape)
+                areas = masks.flatten(1).sum(dim=1)
+                eligible = (~incomplete) & (scores > config.CONFIDENCE_THRESHOLD)
+                eligible = eligible & (areas >= minimum) & (areas <= maximum)
+                indices = torch.nonzero(eligible).flatten()
+                indices = indices[nms(boxes[indices], scores[indices], iou_threshold=config.IOU_THRESHOLD)]
+                candidates = []
+                for index in indices.detach().cpu().tolist():
+                    spans, _bbox = mask_spans(masks[index].detach().cpu().numpy(),
+                                              request.x, request.y, full_mask.shape[1])
+                    candidates.append((index, spans))
+                selected, unmatched = request.select(candidates)
+                if selected:
+                    selection = torch.tensor(selected, dtype=torch.int64, device=boxes.device)
+                    _process_inference_result(
+                        {'output': {'instances': instances[selection]},
+                         'coords': (request.x, request.y), 'window_array': prepared,
+                         'raw_window_array': raw_rgb, 'tile_edge_recovery': True},
+                        parent, full_mask, adipocyte_counter, lock, output_dir,
+                        minimum, maximum, adipocyte_properties)
+        report['selected_complete_detections'] += len(selected)
+        report['unmatched_views'] += unmatched
+        logging.info('Tile-edge recovery %d/%d: %d complete detections; %d unmatched views',
+                     position, len(requests), len(selected), unmatched)
+    report['seconds'] = time.perf_counter() - started
+    diagnostics['tile_edge_recovery'] = report
+    with open(os.path.join(output_dir, 'tile_edge_report.json'), 'w', encoding='utf-8') as handle:
+        json.dump(report, handle, indent=2)
+    if report['unmatched_views']:
+        logging.warning('%d clipped views had no complete recovery match; another window may '
+                        'already represent the cell. Unrecovered fragments remain excluded.',
+                        report['unmatched_views'])
+    return report
+
+
 def _finalize_processed_mask(full_mask, parent, adipocyte_properties, min_area_threshold_pixels,
                              max_area_threshold_pixels, height, width, image_handler,
                              async_enabled, gpu_profiler, mask_cleanup,
@@ -1232,11 +1263,38 @@ def _finalize_processed_mask(full_mask, parent, adipocyte_properties, min_area_t
                              diagnostics=None):
     """Apply merged-label finalization and build final adipocyte outputs."""
     finalization_start = time.time()
+    if getattr(config, 'TILE_EDGE_POLICY', 'recover_internal') != 'legacy':
+        # Recovery produces overlapping complete views. Summed detection areas
+        # would double-count them and can remove otherwise valid large cells.
+        lock_file = memory_manager.acquire_label_mapping_lock(timeout=600)
+        try:
+            mask_areas, adipocyte_ids, final_properties = finalize_raster(
+                full_mask, parent, min_area_threshold_pixels, max_area_threshold_pixels,
+                getattr(config, 'LABEL_MAPPING_WORKING_MB', 64))
+        finally:
+            memory_manager.release_label_mapping_lock(lock_file)
+        elapsed = time.time() - finalization_start
+        if diagnostics is not None:
+            diagnostics.update({
+                'mask_backend': ('compact' if getattr(full_mask, 'is_compact', False)
+                                 else 'memmap' if isinstance(full_mask, np.memmap) else 'memory'),
+                'mask_bytes': _estimate_mask_bytes(height, width),
+                'memory_efficient_finalization': True, 'measurement_basis': 'final_raster',
+                'final_adipocytes': len(adipocyte_ids), 'label_mapping_path': 'cpu_raster_runs',
+                'label_mapping_passes': 2, 'label_mapping_seconds': elapsed,
+                'finalization_seconds': elapsed,
+            })
+            if getattr(full_mask, 'is_compact', False):
+                diagnostics['label_storage'] = full_mask.storage_report()
+        _cleanup_processing_runtime(image_handler, async_enabled)
+        return (full_mask, mask_areas, adipocyte_ids, postprocessed_windows,
+                processed_window_coords, final_properties, mask_cleanup)
     total_pixels = height * width
     use_memory_efficient = (
         getattr(config, 'MEMORY_EFFICIENT_MODE', False) and
         total_pixels > getattr(config, 'MAX_FULL_MASK_PIXELS', 500_000_000)
     )
+    use_incremental_properties = use_memory_efficient and adipocyte_properties is not None
 
     if diagnostics is not None:
         diagnostics['mask_backend'] = 'memmap' if isinstance(full_mask, np.memmap) else 'memory'
@@ -1259,7 +1317,7 @@ def _finalize_processed_mask(full_mask, parent, adipocyte_properties, min_area_t
         unique_labels = unique_labels[unique_labels != 0]
 
     label_mapping_start = time.time()
-    if len(unique_labels) > 0:
+    if len(unique_labels) > 0 and not use_incremental_properties:
         lock_file = None
         try:
             logging.info("\uD83D\uDEA6 Requesting label mapping lock (memory-intensive operation)...")
@@ -1348,12 +1406,12 @@ def _finalize_processed_mask(full_mask, parent, adipocyte_properties, min_area_t
                         peak_usage['usage_percent'],
                         peak_usage['operation'],
                     )
-    else:
+    elif not len(unique_labels):
         logging.info("No labels found for label mapping; leaving mask unchanged")
 
     label_mapping_seconds = time.time() - label_mapping_start
 
-    if use_memory_efficient and adipocyte_properties is not None:
+    if use_incremental_properties:
         logging.info("\uD83E\uDDE0 Using incrementally collected properties (memory-efficient)")
 
         label_to_root = {}
@@ -1404,21 +1462,43 @@ def _finalize_processed_mask(full_mask, parent, adipocyte_properties, min_area_t
 
         logging.info(f"   \uD83D\uDCCA {len(valid_roots)} adipocytes pass area thresholds after merging")
 
+        valid_root_set = set(valid_roots)
         full_remap = {}
         for orig_label in adipocyte_properties.keys():
             root = label_to_root[orig_label]
-            full_remap[orig_label] = root if root in valid_roots else 0
-
-        logging.info("\uD83D\uDD27 Applying area filter to mask (chunked)...")
-        apply_label_mapping_inplace_chunked(full_mask, full_remap)
+            full_remap[orig_label] = root if root in valid_root_set else 0
 
         valid_roots_sorted = sorted(valid_roots)
         relabel_map = {0: 0}
         for new_id, old_root in enumerate(valid_roots_sorted, start=1):
             relabel_map[old_root] = new_id
 
-        logging.info("\uD83D\uDD27 Relabeling to consecutive IDs (chunked)...")
-        apply_label_mapping_inplace_chunked(full_mask, relabel_map)
+        # Compose the three simultaneous mappings before touching the mask:
+        # union-find root -> area filter -> consecutive ID. Preserve the old
+        # identity behavior for labels absent from the collected properties.
+        # This replaces three gigapixel scans with one bounded-memory pass.
+        final_remap = {}
+        for label in unique_labels:
+            root = find(parent, label)
+            filtered = full_remap.get(root, root)
+            final_remap[label] = relabel_map.get(filtered, filtered)
+
+        logging.info("Applying merged labels, area filter and consecutive IDs in one bounded CPU pass")
+        print("LABEL MAPPING PATH: CPU (fused finalization)")
+        mapping_start = time.perf_counter()
+        lock_file = None
+        try:
+            if final_remap:
+                lock_file = memory_manager.acquire_label_mapping_lock(timeout=600)
+                apply_label_mapping_inplace_chunked(full_mask, final_remap)
+        finally:
+            if lock_file:
+                memory_manager.release_label_mapping_lock(lock_file)
+        label_mapping_seconds = time.perf_counter() - mapping_start
+        logging.info("Fused label mapping completed in %.3fs", label_mapping_seconds)
+        if diagnostics is not None:
+            diagnostics['label_mapping_path'] = 'cpu_fused'
+            diagnostics['label_mapping_passes'] = 1 if final_remap else 0
 
         mask_areas = {}
         adipocyte_ids = []
@@ -1529,6 +1609,24 @@ def _finalize_processed_mask(full_mask, parent, adipocyte_properties, min_area_t
     return full_mask, mask_areas, adipocyte_ids, postprocessed_windows, processed_window_coords, final_properties, mask_cleanup
 
 
+def _complete_window_processing(plan, image_handler, predictor, parent, full_mask,
+                                counter, lock, output_dir, minimum, maximum, properties,
+                                diagnostics, async_enabled, gpu_profiler, mask_cleanup,
+                                postprocessed_windows, processed_window_coords):
+    """Release scratch/runtime state if recovery or exact finalization fails."""
+    try:
+        _run_tile_edge_recovery(plan, image_handler, predictor, parent, full_mask,
+                                counter, lock, output_dir, minimum, maximum, properties, diagnostics)
+        return _finalize_processed_mask(
+            full_mask, parent, properties, minimum, maximum, full_mask.shape[0],
+            full_mask.shape[1], image_handler, async_enabled, gpu_profiler, mask_cleanup,
+            postprocessed_windows, processed_window_coords, diagnostics)
+    except BaseException:
+        _cleanup_processing_runtime(image_handler, async_enabled)
+        mask_cleanup()
+        raise
+
+
 # ================================================================
 # MAIN WINDOW PROCESSING FUNCTION
 # ================================================================
@@ -1554,6 +1652,7 @@ def process_all_windows(image_handler, predictor, window_size, stride, min_area_
     
     logging.debug("\uD83D\uDE80 Processing all windows with batched inference...")
     width, height = image_handler.width, image_handler.height
+    edge_recovery = RecoveryPlan(getattr(config, 'TILE_EDGE_POLICY', 'recover_internal'), (height, width))
     diagnostics = {
         'execution_path': 'generic_batched',
         'window_mode': 'full_image' if window_coords is None else 'selected_windows_generic',
@@ -1601,7 +1700,8 @@ def process_all_windows(image_handler, predictor, window_size, stride, min_area_
     
     # Initialize incremental property collection if enabled
     # This avoids multiple regionprops() scans on the gigapixel mask
-    adipocyte_properties = {} if getattr(config, 'INCREMENTAL_PROPERTY_COLLECTION', True) else None
+    adipocyte_properties = {} if (edge_recovery.policy == 'legacy' and
+        getattr(config, 'INCREMENTAL_PROPERTY_COLLECTION', True)) else None
 
     # Initialize batched inference manager
     batch_manager = BatchedInferenceManager(predictor, config.BATCH_INFERENCE_SIZE)
@@ -1624,6 +1724,7 @@ def process_all_windows(image_handler, predictor, window_size, stride, min_area_
             postprocessed_windows,
             window_coords,
             adipocyte_properties,  # Added for incremental property collection
+            edge_recovery,
         ) = args
         try:
             # Monitor GPU every 20 windows processed
@@ -1647,10 +1748,13 @@ def process_all_windows(image_handler, predictor, window_size, stride, min_area_
                 output_dir,
                 lock,
                 adipocyte_properties,  # Pass through for property collection
+                edge_recovery,
             )
             inference_worker_batched(original_args, batch_manager)
             
         except Exception as e:
+            if isinstance(e, TileEdgeRecoveryError) or getattr(full_mask, 'is_compact', False):
+                raise
             # Check for memory-related errors
             error_message = str(e)
             if any(keyword in error_message.lower() for keyword in ['memory', 'out of memory', 'oom', 'cannot allocate', 'cannot read raw tile']):
@@ -1686,6 +1790,7 @@ def process_all_windows(image_handler, predictor, window_size, stride, min_area_
             postprocessed_windows,
             window_coords,
             adipocyte_properties,  # Include for incremental property collection
+            edge_recovery,
         ))
 
     # Use ThreadPoolExecutor to process windows in parallel
@@ -1696,20 +1801,25 @@ def process_all_windows(image_handler, predictor, window_size, stride, min_area_
     if config.ENABLE_PROFILING:
         logging.info(f"\uD83D\uDE80 Starting batched processing with {max_workers} workers, batch size {config.BATCH_INFERENCE_SIZE}")
     
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        list(ColorChangingTqdm(executor.map(inference_worker_collect_batched, worker_args), total=total_windows, desc="\U0001F9EC Processing Windows (Batched)"))
-    print()  # Add line break after progress bar
-    
-    # Process any remaining windows in the batch
-    remaining_results = batch_manager.process_remaining_batch()
-    if remaining_results:
-        for result_data in remaining_results:
-            _process_inference_result(result_data, parent, full_mask, 
-                                    adipocyte_counter, lock, output_dir,
-                                    min_area_threshold_pixels, max_area_threshold_pixels,
-                                    adipocyte_properties)
-        if config.ENABLE_PROFILING:
-            logging.info(f"   \uD83D\uDD04 Processed {len(remaining_results)} remaining windows from final batch")
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            list(ColorChangingTqdm(executor.map(inference_worker_collect_batched, worker_args), total=total_windows, desc="\U0001F9EC Processing Windows (Batched)"))
+        print()  # Add line break after progress bar
+
+        # Process any remaining windows in the batch.
+        remaining_results = batch_manager.process_remaining_batch()
+        if remaining_results:
+            for result_data in remaining_results:
+                _process_inference_result(result_data, parent, full_mask,
+                                          adipocyte_counter, lock, output_dir,
+                                          min_area_threshold_pixels, max_area_threshold_pixels,
+                                          adipocyte_properties, edge_recovery=edge_recovery)
+            if config.ENABLE_PROFILING:
+                logging.info(f"   \uD83D\uDD04 Processed {len(remaining_results)} remaining windows from final batch")
+    except BaseException:
+        _cleanup_processing_runtime(image_handler, async_enabled)
+        mask_cleanup()
+        raise
     
     if config.ENABLE_PROFILING:
         processing_time = time.time() - processing_start
@@ -1731,22 +1841,11 @@ def process_all_windows(image_handler, predictor, window_size, stride, min_area_
         gpu_profiler.log_memory_usage("After Window Processing")
     diagnostics['window_count_processed'] = int(total_windows)
     diagnostics['window_count_ready_for_inference'] = int(total_windows)
-    results = _finalize_processed_mask(
-        full_mask=full_mask,
-        parent=parent,
-        adipocyte_properties=adipocyte_properties,
-        min_area_threshold_pixels=min_area_threshold_pixels,
-        max_area_threshold_pixels=max_area_threshold_pixels,
-        height=height,
-        width=width,
-        image_handler=image_handler,
-        async_enabled=async_enabled,
-        gpu_profiler=gpu_profiler,
-        mask_cleanup=mask_cleanup,
-        postprocessed_windows=postprocessed_windows,
-        processed_window_coords=window_coords,
-        diagnostics=diagnostics,
-    )
+    results = _complete_window_processing(
+        edge_recovery, image_handler, predictor, parent, full_mask, adipocyte_counter,
+        lock, output_dir, min_area_threshold_pixels, max_area_threshold_pixels,
+        adipocyte_properties, diagnostics, async_enabled, gpu_profiler, mask_cleanup,
+        postprocessed_windows, window_coords)
     _set_execution_diagnostics(diagnostics)
     return results
 
@@ -1795,6 +1894,7 @@ def process_selected_windows_threaded(image_handler, predictor, window_size, str
     Each worker performs read, preprocess, inference, and result application locally.
     """
     width, height = image_handler.width, image_handler.height
+    edge_recovery = RecoveryPlan(getattr(config, 'TILE_EDGE_POLICY', 'recover_internal'), (height, width))
     selected_window_coords = list(window_coords or [])
     total_windows = len(selected_window_coords)
     max_workers = max(1, int(config.MAX_IO_WORKERS))
@@ -1835,7 +1935,8 @@ def process_selected_windows_threaded(image_handler, predictor, window_size, str
     stats_lock = threading.Lock()
     postprocessed_windows = []
     processed_window_coords = []
-    adipocyte_properties = {} if getattr(config, 'INCREMENTAL_PROPERTY_COLLECTION', True) else None
+    adipocyte_properties = {} if (edge_recovery.policy == 'legacy' and
+        getattr(config, 'INCREMENTAL_PROPERTY_COLLECTION', True)) else None
 
     processing_start = time.time()
     processed_counter = [0]
@@ -1880,14 +1981,20 @@ def process_selected_windows_threaded(image_handler, predictor, window_size, str
             output_dir,
             lock,
             adipocyte_properties,
+            edge_recovery,
         ))
 
     progress_bar = ColorChangingTqdm(total=total_windows, desc="\U0001F9EC Processing Windows (Threaded)")
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = [executor.submit(inference_worker_collect_threaded, args) for args in worker_args]
-            for _ in concurrent.futures.as_completed(futures):
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
                 progress_bar.update(1)
+    except BaseException:
+        _cleanup_processing_runtime(image_handler, async_enabled)
+        mask_cleanup()
+        raise
     finally:
         progress_bar.close()
         print()
@@ -1908,22 +2015,11 @@ def process_selected_windows_threaded(image_handler, predictor, window_size, str
     if gpu_profiler is not None:
         gpu_profiler.log_memory_usage("After Window Processing")
 
-    results = _finalize_processed_mask(
-        full_mask=full_mask,
-        parent=parent,
-        adipocyte_properties=adipocyte_properties,
-        min_area_threshold_pixels=min_area_threshold_pixels,
-        max_area_threshold_pixels=max_area_threshold_pixels,
-        height=height,
-        width=width,
-        image_handler=image_handler,
-        async_enabled=async_enabled,
-        gpu_profiler=gpu_profiler,
-        mask_cleanup=mask_cleanup,
-        postprocessed_windows=postprocessed_windows,
-        processed_window_coords=processed_window_coords,
-        diagnostics=diagnostics,
-    )
+    results = _complete_window_processing(
+        edge_recovery, image_handler, predictor, parent, full_mask, adipocyte_counter,
+        lock, output_dir, min_area_threshold_pixels, max_area_threshold_pixels,
+        adipocyte_properties, diagnostics, async_enabled, gpu_profiler, mask_cleanup,
+        postprocessed_windows, processed_window_coords)
     _set_execution_diagnostics(diagnostics)
     return results
 

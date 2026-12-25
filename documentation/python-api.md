@@ -162,7 +162,7 @@ Load Detectron2 models directly:
 ```python
 from models import configure_adipocyte_model, configure_tumor_model
 
-# Load adipocyte model (downloads from Hugging Face if access is available)
+# Load adipocyte model (downloads from Hugging Face if missing)
 predictor = configure_adipocyte_model()
 
 # Load tumor model
@@ -189,7 +189,6 @@ cache = get_cache_dir()
 print(f"Models cached at: {cache}")
 
 # Ensure a model is available locally.
-# If the Hugging Face repo is private, this requires HF_TOKEN or a prior login.
 model_path = ensure_model("adipocyte")
 ```
 

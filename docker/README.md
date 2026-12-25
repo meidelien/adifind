@@ -15,9 +15,9 @@ docker build -t adifind:cpu -f docker/Dockerfile.cpu .
 
 Both Docker images intentionally use the pip-native `openslide-bin` path. This keeps the CPU and GPU containers on the same OpenSlide runtime strategy and avoids Conda or distro OpenSlide drift across images.
 
-### 2. Optionally bundle canonical model files
+### 2. Model checkpoints
 
-If you want model weights baked into the image, place them under `docker/models/` before building:
+Both image builds download all three canonical checkpoints into `/app/models` automatically. The build machine needs internet access and enough disk space. You can seed the build with local checkpoints by placing them under `docker/models/`:
 
 ```text
 docker/models/
@@ -26,7 +26,7 @@ docker/models/
 `- tissue/adifind_tissue_guidance.pth
 ```
 
-Legacy checkpoint filenames are not supported. If you do not bundle the files, AdiFind will try to download the canonical `adifind_*` checkpoints on first use. The current Hugging Face model repo is private, so no-token container runs should use bundled or mounted canonical model files.
+Legacy checkpoint filenames are not supported. Any missing files are downloaded from Hugging Face during the image build. At runtime, AdiFind uses the cached checkpoints automatically; mounted model directories can still override them.
 
 ### 3. Run analysis
 
@@ -153,4 +153,4 @@ If the container reports an invalid model directory, ensure the directory contai
 
 ### No bundled model files present
 
-That is supported only when the runtime has access to the model repo. Today that means Hugging Face authentication or a future public repo; otherwise mount or bundle the canonical checkpoint files.
+The checkpoints are included in the provided images. If you build an image without network access, bundle all three canonical files or mount a model directory at runtime.

@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-04",
+  "branch": "codex/compact-label-memory",
+  "base_commit": "1371dc53bc4c10845baefffd9f9a9204d84aa24a",
+  "tested_code_commit": "8bec122addb5e667f6c5006b7a5ae4c921f3b8f7",
+  "slide_sha256": "5145d473037619b339baebe3442a818c0e8e574f6be99676e725a7346de9f9d1",
+  "checkpoint_hashes": {
+    "adifind_adipocyte.pth": "d4ccc3212b23b0dbbfdad8679c2d1ffc5e5c1957aaf0d3034ebf0be66299675a",
+    "adifind_tumor.pth": "c81bbb12e8db8bbe93e110bd253d0b4d9fddc9a757ea458c4ecabfd0aab1c322",
+    "adifind_tissue_guidance.pth": "8a25bcefeb1a0184fefaed50c19ccd183afc1dab493fa09914bec8507cc742ae"
+  },
+  "hardware": {
+    "cpu": "AMD Ryzen 9 7950X 16-Core Processor",
+    "physical_memory_bytes": 136520663040,
+    "gpu": "NVIDIA GeForce RTX 4070 Ti",
+    "gpu_memory_mib": 12282,
+    "nvidia_driver": "610.88"
+  },
+  "configuration": {
+    "device": "cuda",
+    "preprocessing": "cuda",
+    "primary_workers": 4,
+    "recovery": "sequential",
+    "window": [
+      2000,
+      2000
+    ],
+    "stride": [
+      1700,
+      1700
+    ],
+    "primary_windows": 3312,
+    "recovery_windows": 348,
+    "mpp": 0.2485,
+    "label_dtype": "uint32",
+    "decoded_label_cache_mib": 64,
+    "annotation_pixels_cap": 16000000,
+    "annotation_format": "uncompressed RGB TIFF",
+    "raw_label_export": false
+  },
+  "compact": {
+    "repetitions": 3,
+    "full_process_seconds": [
+      694.1215453,
+      694.689491,
+      691.2546857
+    ],
+    "median_seconds": 694.1215453,
+    "peak_ram_gib": [
+      3.096202850341797,
+      3.0947837829589844,
+      3.0965194702148438
+    ],
+    "median_peak_ram_gib": 3.096202850341797,
+    "median_gpu_whole_device_peak_mib": 11762.0,
+    "median_stage_seconds": {
+      "tumor_segmentation": 1.195,
+      "tissue_guidance": 4.16,
+      "window_execution": 392.347,
+      "tile_edge_recovery": 121.118,
+      "finalization": 75.06,
+      "export": 36.815,
+      "annotated_image": 13.854,
+      "visualization_total": 13.854,
+      "total_slide": 687.921
+    },
+    "median_cpu_seconds": 3385.46875,
+    "median_peak_commit_gib": 13.7681884765625,
+    "median_scratch_peak_mib": 133.44921875
+  },
+  "fresh_unchanged_control": {
+    "repetitions": 1,
+    "full_process_seconds": 540.3164444,
+    "peak_ram_gib": 104.07748413085938,
+    "gpu_whole_device_peak_mib": 11767.0,
+    "stage_seconds": {
+      "tumor_segmentation": 2.684,
+      "tissue_guidance": 4.345,
+      "window_execution": 292.87,
+      "tile_edge_recovery": 109.021,
+      "finalization": 57.628,
+      "export": 19.861,
+      "annotated_image": 19.124,
+      "visualization_total": 19.125,
+      "total_slide": 530.02
+    }
+  },
+  "previous_unchanged_baseline": {
+    "full_process_seconds": [
+      614.5456151,
+      585.1537601,
+      597.9776099
+    ],
+    "median_seconds": 597.9776099,
+    "min_seconds": 585.1537601,
+    "max_seconds": 614.5456151,
+    "cells": [
+      18327,
+      18327,
+      18327
+    ],
+    "median_peak_ram_gib": 95.77697372436523,
+    "median_gpu_whole_device_peak_mib": 11501.0
+  },
+  "comparison_to_fresh_control": {
+    "peak_ram_reduction_percent": 97.02509829460438,
+    "runtime_increase_percent": 28.465744934118085
+  },
+  "validation": {
+    "tests_passed": 910,
+    "real_K106942": {
+      "scope": "Identical real GPU model predictions on K106942, dense versus compact storage",
+      "completed": true,
+      "shape": [
+        12962,
+        13943
+      ],
+      "processed_result_calls": 65,
+      "cells": 2507,
+      "exact_pixel_labels": true,
+      "exact_final_measurements": true,
+      "exact_nearest_annotation_sampling": true,
+      "label_sha256": "feafc2b5d927ff21a2d4f499beb2d18371442d014014eb34d5db903f942da34b",
+      "exact_real_tumor_projections": 1,
+      "timing_benchmark": false
+    },
+    "TCGA_cells_every_run": 18327,
+    "TCGA_matched_cells": 18327,
+    "TCGA_exact_area_matches_to_control": 18323,
+    "TCGA_maximum_area_difference_pixels": 72,
+    "TCGA_maximum_centroid_difference_pixels": 0.1516204405533884,
+    "TCGA_nearest_tumour_distance_max_difference_um": 0,
+    "TCGA_annotation_RGB_identical": true,
+    "compact_repeats_measurements_identical": true,
+    "TCGA_full_resolution_pixel_masks_compared": false,
+    "qupath_embedded_measurements_and_metadata_preserved": true
+  },
+  "limitations": [
+    "Original baseline consists of three earlier same-host fresh-process runs; one additional unchanged control was run in this experiment.",
+    "Independent primary completion orders can change IDs and tiny overlap ownership; positions and measurements are matched independently of IDs.",
+    "K106942 dense/compact pixel equivalence used identical actual GPU predictions. Large-slide comparisons use measurements, output checks and annotated RGB, not full-resolution label-mask comparison.",
+    "Four primary workers, sequential recovery, batch one, GPU inference/preprocessing and the original model/threshold/MPP settings remain unchanged.",
+    "The aborted first storage-only diagnostic is excluded from timings. Its additional dense tumour projection was removed in the final implementation.",
+    "Process RAM counters do not include the operating system filesystem cache; compact scratch and GPU memory are reported separately."
+  ]
+}

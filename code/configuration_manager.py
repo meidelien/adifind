@@ -19,6 +19,7 @@ This ensures:
 
 import logging
 from config import config
+from model_registry import TUMOR_PIPELINE_VERSIONS
 
 
 VALID_ANNOTATED_IMAGE_SAVE_MODES = {'fast', 'balanced', 'high_quality'}
@@ -33,6 +34,11 @@ def update_config_from_args(args):
     """
     # Verbose / quiet logging
     config.VERBOSE_LOGGING = getattr(args, 'verbose', False)
+    config.GPU_ID = int(getattr(args, 'gpu_id', 0))
+    tile_policy = getattr(args, 'tile_edge_policy', 'recover_internal')
+    if tile_policy not in {'recover_internal', 'exclude_internal', 'legacy'}:
+        raise ValueError(f'Unknown tile-edge policy: {tile_policy}')
+    config.TILE_EDGE_POLICY = tile_policy
 
     # Update configuration from file if provided
     if args.config_file:
@@ -51,19 +57,36 @@ def update_config_from_args(args):
         config.SAVE_TISSUE_WINDOW_GRID_THUMBNAIL = True
         logging.info("\uD83E\uDE9F Tissue window grid thumbnail will be saved (low-res preview)")
 
-    if args.tumor_segmentation:
+    tumor_annotations = getattr(args, 'tumor_annotations', None)
+    tumor_enabled = bool(args.tumor_segmentation or tumor_annotations or
+                         getattr(args, 'tumor_pipeline', 'legacy') == 'manual')
+    config.TUMOR_PIPELINE = getattr(args, 'tumor_pipeline', 'legacy')
+    config.TUMOR_ALGORITHM_VERSION = TUMOR_PIPELINE_VERSIONS[config.TUMOR_PIPELINE]
+    args.tumor_algorithm_version = config.TUMOR_ALGORITHM_VERSION
+    config.TUMOR_MASK_POLICY = getattr(args, 'tumor_mask_policy', 'consensus')
+    config.TUMOR_ANNOTATIONS = tumor_annotations
+    config.TUMOR_MANUAL_MAX_DIM = getattr(args, 'tumor_manual_max_dim', 4096)
+
+    if tumor_enabled:
         config.ENABLE_TUMOR_SEGMENTATION = True
-        logging.info("\uD83D\uDD2C Tumor segmentation enabled")
+        if tumor_annotations:
+            logging.info("\uD83D\uDD2C Tumor segmentation enabled from reviewed annotations: %s", tumor_annotations)
+        else:
+            logging.info(
+                "\uD83D\uDD2C Tumor segmentation enabled (pipeline=%s, policy=%s)",
+                config.TUMOR_PIPELINE,
+                config.TUMOR_MASK_POLICY,
+            )
     else:
         config.ENABLE_TUMOR_SEGMENTATION = False
         logging.debug("\u2139\uFE0F Tumor segmentation disabled")
     
     if args.save_distance_map:
-        if args.tumor_segmentation:
+        if tumor_enabled:
             config.SAVE_DISTANCE_COLORED_IMAGE = True
             logging.info("\uD83C\uDF08 Distance-colored visualization enabled")
         else:
-            logging.warning("\u26A0\uFE0F --save_distance_map requires --tumor_segmentation. Distance map disabled.")
+            logging.warning("\u26A0\uFE0F --save_distance_map requires tumor segmentation or annotations. Distance map disabled.")
             config.SAVE_DISTANCE_COLORED_IMAGE = False
     else:
         config.SAVE_DISTANCE_COLORED_IMAGE = False
@@ -177,6 +200,11 @@ def update_config_from_args(args):
         annotated_state = "enabled" if bool(getattr(config, 'SAVE_ANNOTATED_IMAGE', True)) else "disabled"
         logging.info("\uD83D\uDDBC\uFE0F Annotated image saving %s (config default)", annotated_state)
 
+    # This export opt-in must not leak between runs sharing this config object.
+    config.INCLUDE_TUMOR_IN_QUPATH = bool(getattr(args, 'include_tumor_in_qupath', False))
+    if config.INCLUDE_TUMOR_IN_QUPATH:
+        logging.info('Separate tumor annotations requested in the main QuPath GeoJSON')
+
     if getattr(args, 'save_qupath_annotation', False):
         config.ENABLE_QUPATH_EXPORT = True
         config.SAVE_QUPATH_GEOJSON = True
@@ -226,10 +254,18 @@ def update_config_from_args(args):
         logging.info("\uD83D\uDCBE Low-memory mode enabled (for 64GB RAM systems)")
     elif hasattr(args, 'memmap_mask') and args.memmap_mask:
         config.USE_MEMMAP_MASK = True
+        config.LABEL_STORAGE = 'memmap'
         logging.info("\uD83D\uDCBE Memory-mapped mask storage enabled")
     else:
         # Auto-detect low memory systems
         _auto_detect_low_memory()
+
+    if getattr(args, 'label_storage', None) is not None:
+        config.LABEL_STORAGE = args.label_storage
+    if getattr(args, 'label_cache_mb', None) is not None:
+        if args.label_cache_mb < 1:
+            raise ValueError('--label_cache_mb must be at least 1')
+        config.LABEL_CACHE_MB = args.label_cache_mb
 
 
 def _enable_low_memory_mode():

@@ -36,6 +36,17 @@ class _TumorPredictor:
         return [{"instances": self._instances}]
 
 
+class _SequenceTumorPredictor:
+    def __init__(self, masks_by_call):
+        self._masks_by_call = list(masks_by_call)
+        self.images = []
+
+    def __call__(self, images):
+        self.images.append(np.array(images[0], copy=True))
+        masks = np.asarray(self._masks_by_call[len(self.images) - 1], dtype=bool)
+        return [{"instances": _TumorInstances(masks)}]
+
+
 def test_tumor_segmentation_preserves_instance_labels(monkeypatch):
     import tumor_detection
 
@@ -64,6 +75,228 @@ def test_tumor_segmentation_preserves_instance_labels(monkeypatch):
     assert np.all(tumor_mask[1:3, 1:3] == 2)
     assert tumor_areas == [4, 4]
     assert tumor_centroids == [(3.5, 3.5), (1.5, 1.5)]
+
+
+def test_interim_ensemble_converts_channels_inverts_flips_and_votes(monkeypatch):
+    import tumor_detection
+
+    monkeypatch.setattr(tumor_detection.config, "MIN_TUMOR_AREA_PIXELS", 1)
+    rgb = np.zeros((6, 7, 3), dtype=np.uint8)
+    rgb[:, :, 0] = np.arange(7, dtype=np.uint8)
+    rgb[:, :, 1] = 50
+    rgb[:, :, 2] = np.arange(6, dtype=np.uint8)[:, None] + 100
+
+    legacy = np.zeros((6, 7), dtype=bool)
+    corrected = np.zeros_like(legacy)
+    horizontal_slide = np.zeros_like(legacy)
+    vertical_slide = np.zeros_like(legacy)
+    legacy[1, 1] = True
+    corrected[1, 1] = True
+    corrected[4, 5] = True
+    horizontal_slide[4, 5] = True
+    horizontal_slide[2, 3] = True
+    vertical_slide[3, 2] = True
+
+    predictor = _SequenceTumorPredictor([
+        legacy[None, ...],
+        corrected[None, ...],
+        np.fliplr(horizontal_slide)[None, ...],
+        np.flipud(vertical_slide)[None, ...],
+    ])
+    result = tumor_detection.optimized_segment_tumour_interim_ensemble(
+        rgb,
+        predictor,
+        full_shape=(960, 1120),
+        mask_policy="consensus",
+    )
+
+    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    assert np.array_equal(predictor.images[0], rgb)
+    assert np.array_equal(predictor.images[1], bgr)
+    assert np.array_equal(predictor.images[2], np.fliplr(bgr))
+    assert np.array_equal(predictor.images[3], np.flipud(bgr))
+    assert result["vote_map"][1, 1] == 2
+    assert result["vote_map"][4, 5] == 2
+    assert result["vote_map"][2, 3] == 1
+    assert result["vote_map"][3, 2] == 1
+    assert result["consensus_mask"].sum() == 2
+    assert result["sensitive_mask"].sum() == 4
+    assert result["uncertain_mask"].sum() == 2
+    assert result["num_tumors"] == 2
+    assert set(np.unique(result["tumor_mask_thumbnail"])) == {0, 1, 2}
+
+    sensitive_result = tumor_detection.optimized_segment_tumour_interim_ensemble(
+        rgb,
+        _SequenceTumorPredictor([
+            legacy[None, ...],
+            corrected[None, ...],
+            np.fliplr(horizontal_slide)[None, ...],
+            np.flipud(vertical_slide)[None, ...],
+        ]),
+        full_shape=(960, 1120),
+        mask_policy="sensitive",
+    )
+    assert np.count_nonzero(sensitive_result["tumor_mask_thumbnail"]) == 4
+
+
+def test_interim_ensemble_empty_masks_are_safe(monkeypatch):
+    import tumor_detection
+
+    monkeypatch.setattr(tumor_detection.config, "MIN_TUMOR_AREA_PIXELS", 1)
+    empty = np.empty((0, 5, 6), dtype=bool)
+    result = tumor_detection.optimized_segment_tumour_interim_ensemble(
+        np.zeros((5, 6, 3), dtype=np.uint8),
+        _SequenceTumorPredictor([empty, empty, empty, empty]),
+        full_shape=(800, 960),
+    )
+
+    assert result["num_tumors"] == 0
+    assert not result["sensitive_mask"].any()
+    assert not result["tumor_mask_analysis"].any()
+
+
+def test_interim_artifacts_are_named_and_marked_for_review(tmp_path):
+    import json
+    import tumor_detection
+
+    consensus = np.zeros((8, 9), dtype=bool)
+    consensus[2:6, 2:6] = True
+    sensitive = consensus.copy()
+    sensitive[1, 1] = True
+    ensemble = {
+        "consensus_mask": consensus,
+        "sensitive_mask": sensitive,
+        "uncertain_mask": sensitive & ~consensus,
+        "vote_map": consensus.astype(np.uint8) * 2 + (sensitive & ~consensus).astype(np.uint8),
+        "per_view_masks": {
+            "legacy_rgb": consensus,
+            "corrected_bgr": sensitive,
+            "corrected_bgr_horizontal_flip": consensus,
+            "corrected_bgr_vertical_flip": consensus,
+        },
+    }
+    qc = tumor_detection.save_interim_tumor_artifacts(
+        str(tmp_path),
+        "slide",
+        np.zeros((8, 9, 3), dtype=np.uint8),
+        ensemble,
+        (800, 900),
+        "consensus",
+    )
+
+    expected = {
+        "slide_tumor_consensus.geojson",
+        "slide_tumor_sensitive.geojson",
+        "slide_tumor_review_overlay.png",
+        "slide_tumor_vote_map.npz",
+        "slide_tumor_qc.json",
+    }
+    assert expected.issubset({path.name for path in tmp_path.iterdir()})
+    assert qc["source"] == "interim_consensus"
+    assert qc["qc_status"] == "unvalidated_interim_review_required"
+    saved_qc = json.loads((tmp_path / "slide_tumor_qc.json").read_text(encoding="utf-8"))
+    consensus_geojson = json.loads(
+        (tmp_path / "slide_tumor_consensus.geojson").read_text(encoding="utf-8")
+    )
+    with np.load(tmp_path / "slide_tumor_vote_map.npz") as vote_archive:
+        assert set(vote_archive.files) == {
+            "vote_map",
+            "consensus_mask",
+            "sensitive_mask",
+            "uncertain_mask",
+            "legacy_rgb",
+            "corrected_bgr",
+            "corrected_bgr_horizontal_flip",
+            "corrected_bgr_vertical_flip",
+        }
+    assert saved_qc["review_required"] is True
+    assert consensus_geojson["features"][0]["properties"]["classification"]["name"] == "Tumour"
+    assert "colorRGB" in consensus_geojson["features"][0]["properties"]["classification"]
+
+
+def test_tumor_geojson_round_trip_preserves_boundary_and_hole(tmp_path):
+    from scipy.ndimage import binary_erosion, distance_transform_edt
+    import tumor_detection
+
+    mask = np.zeros((14, 16), dtype=bool)
+    mask[2:12, 3:14] = True
+    mask[5:9, 7:10] = False
+    geojson_path = tmp_path / "candidate.geojson"
+    tumor_detection.export_tumor_mask_geojson(
+        mask,
+        full_shape=mask.shape,
+        output_path=str(geojson_path),
+        classification_name="Tumour",
+        color_rgb=(230, 57, 70),
+        source="interim_consensus",
+    )
+    reconstructed = tumor_detection.load_reviewed_tumor_annotations(
+        str(geojson_path),
+        thumbnail_shape=mask.shape,
+        full_shape=mask.shape,
+        analysis_downsample=1,
+    )[1] > 0
+
+    expected_boundary = mask ^ binary_erosion(mask)
+    reconstructed_boundary = reconstructed ^ binary_erosion(reconstructed)
+    assert reconstructed[3, 4]
+    assert not reconstructed[6, 8]
+    assert distance_transform_edt(~reconstructed_boundary)[expected_boundary].max() <= 1.5
+    assert distance_transform_edt(~expected_boundary)[reconstructed_boundary].max() <= 1.5
+
+
+def test_external_geojson_supports_multipolygons_holes_and_changes_distance(tmp_path, monkeypatch):
+    import json
+    import tumor_detection
+
+    document = {
+        "type": "FeatureCollection",
+        "features": [{
+            "type": "Feature",
+            "geometry": {
+                "type": "MultiPolygon",
+                "coordinates": [
+                    [[[1, 1], [9, 1], [9, 9], [1, 9], [1, 1]],
+                     [[4, 4], [6, 4], [6, 6], [4, 6], [4, 4]]],
+                    [[[14, 14], [18, 14], [18, 18], [14, 18], [14, 14]]],
+                ],
+            },
+            "properties": {"classification": {"name": "Tumour"}},
+        }, {
+            "type": "Feature",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[11, 1], [13, 1], [13, 3], [11, 3], [11, 1]]],
+            },
+            "properties": {"classification": {"name": "Possible tumour"}},
+        }],
+    }
+    annotation_path = tmp_path / "reviewed.geojson"
+    annotation_path.write_text(json.dumps(document), encoding="utf-8")
+    labels = tumor_detection.load_reviewed_tumor_annotations(
+        str(annotation_path),
+        thumbnail_shape=(20, 20),
+        full_shape=(20, 20),
+        analysis_downsample=1,
+    )[1]
+
+    assert labels[2, 2] > 0
+    assert labels[5, 5] == 0
+    assert labels[16, 16] > 0
+    assert labels[2, 12] == 0
+
+    monkeypatch.setattr(tumor_detection.config, "USE_CUPY", False)
+    monkeypatch.setattr(tumor_detection.config, "MIN_TUMOR_PIXELS_FOR_DISTANCE", 1)
+    adipocytes = np.zeros((20, 20), dtype=np.uint16)
+    adipocytes[10, 10] = 1
+    with_external, _ = tumor_detection.optimized_compute_adipocyte_distance_metrics(
+        {1: 1}, adipocytes, labels, 1.0, (20, 20), analysis_downsample=1
+    )
+    with_empty, _ = tumor_detection.optimized_compute_adipocyte_distance_metrics(
+        {1: 1}, adipocytes, np.zeros_like(labels), 1.0, (20, 20), analysis_downsample=1
+    )
+    assert with_external[1] >= 0
+    assert with_empty[1] == -1
 
 
 def test_labelled_tumor_distance_metrics_return_closest_ids(monkeypatch):

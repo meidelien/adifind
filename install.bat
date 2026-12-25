@@ -44,6 +44,15 @@ if errorlevel 1 (
 )
 
 echo.
+echo Downloading all AdiFind model checkpoints...
+call conda run -n adifind adifind-download-models
+if errorlevel 1 (
+    echo.
+    echo ERROR: Model downloads failed. Check internet access and retry.
+    goto :fail
+)
+
+echo.
 echo Running post-install validation from the repository root...
 call conda run -n adifind python -c "import torch, detectron2, openslide; print('PyTorch', torch.__version__, 'CUDA:', torch.cuda.is_available(), '| Detectron2', detectron2.__version__, '| OpenSlide', openslide.__library_version__)"
 if errorlevel 1 (
@@ -99,11 +108,7 @@ echo   conda run -n adifind adifind example_data/K106942.svs --tissue_guidance -
 echo   conda run -n adifind python code/main.py example_data/K106942.svs --tissue_guidance --dry_run
 echo.
 echo Model downloads:
-echo   Authenticated Hugging Face access downloads models automatically.
-echo   Otherwise, use local canonical checkpoint files:
-echo     adifind_adipocyte.pth
-echo     adifind_tumor.pth
-echo     adifind_tissue_guidance.pth
+echo   All three model checkpoints are available.
 echo.
 goto :success
 

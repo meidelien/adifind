@@ -8,6 +8,12 @@ from typing import Optional, Tuple
 
 
 DEFAULT_HF_REPO = "letarg/adifind"
+TUMOR_PIPELINE_VERSIONS = {
+    'legacy': 'legacy_d4_v1',
+    'legacy_single': 'legacy_single_v1',
+    'interim_ensemble': 'interim_four_view_v1',
+    'manual': 'manual_polygon_v1',
+}
 DETECTRON2_BASE_CONFIG = "COCO-InstanceSegmentation/mask_rcnn_X_101_32x8d_FPN_3x.yaml"
 
 MODEL_FILENAMES = {
@@ -96,6 +102,7 @@ def merge_detectron2_builtin_config(cfg, config_name: str = DETECTRON2_BASE_CONF
 
 
 __all__ = [
+    "TUMOR_PIPELINE_VERSIONS",
     "DEFAULT_HF_REPO",
     "DETECTRON2_BASE_CONFIG",
     "MODEL_FILENAMES",

@@ -19,12 +19,18 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 RUNTIME_CONFIG_FIELDS = (
     "ENABLE_TISSUE_GUIDANCE",
     "ENABLE_TUMOR_SEGMENTATION",
+    "TUMOR_PIPELINE",
+    "TUMOR_ALGORITHM_VERSION",
+    "TUMOR_MASK_POLICY",
+    "TUMOR_ANNOTATIONS",
     "USE_GPU_INFERENCE",
     "USE_CUPY",
     "USE_GPU_PREPROCESSING",
+    "GPU_ID",
     "ENABLE_GPU_LABEL_MAPPING",
     "ENABLE_QUPATH_EXPORT",
     "SAVE_QUPATH_GEOJSON",
+    "INCLUDE_TUMOR_IN_QUPATH",
     "SAVE_DISTANCE_COLORED_IMAGE",
     "SAVE_ANNOTATED_IMAGE",
     "SAVE_TUMOR_ZONE_OVERLAY_IMAGE",
@@ -141,6 +147,14 @@ def desktop_qt(monkeypatch, tmp_path):
         QtCore.QSettings.UserScope,
         str(tmp_path),
     )
+    # The organization/application constructor uses NativeFormat on Windows,
+    # even after setDefaultFormat(). Keep tests out of the user's registry.
+    settings_class = QtCore.QSettings
+    class IniSettings(settings_class):
+        def __init__(self, organization, application):
+            super().__init__(settings_class.IniFormat, settings_class.UserScope,
+                             organization, application)
+    monkeypatch.setattr(QtCore, 'QSettings', IniSettings)
     settings = QtCore.QSettings("adi", "adifind_desktop")
     settings.clear()
     settings.sync()
@@ -157,6 +171,20 @@ def desktop_qt(monkeypatch, tmp_path):
 
 class TestImports:
     """Verify all required packages can be imported."""
+
+    def test_torch_import_from_repository_root(self):
+        check = (
+            "import torch, code, sysconfig; from pathlib import Path; "
+            "assert Path(code.__file__).resolve() == "
+            "(Path(sysconfig.get_path('stdlib')) / 'code.py').resolve()"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", check],
+            capture_output=True,
+            text=True,
+            cwd=Path(__file__).resolve().parent.parent,
+        )
+        assert result.returncode == 0, result.stderr
 
     def test_torch_import(self):
         import torch
@@ -249,10 +277,11 @@ class TestAdiFind:
                 )
 
     def test_version_defined(self):
-        from __init__ import __version__
+        from adifind import __version__, process_image
 
         assert __version__
         assert "." in __version__
+        assert callable(process_image)
 
     def test_argument_parser(self):
         from argument_parser import parse_arguments
@@ -457,9 +486,92 @@ class TestModelRegistry:
 
 
 class TestModelDownloader:
-    """Verify downloader errors stay actionable for private Hugging Face repos."""
+    """Verify downloader errors and installation-time model downloads."""
 
-    def test_private_repo_auth_error_is_clear(self, monkeypatch):
+    def test_bundled_model_is_used_without_creating_a_cache(self, monkeypatch, tmp_path):
+        import model_downloader
+        from model_registry import DEFAULT_HF_REPO, MODEL_FILENAMES
+
+        bundled = tmp_path / "bundled" / MODEL_FILENAMES["adipocyte"]
+        bundled.parent.mkdir()
+        bundled.write_bytes(b"checkpoint")
+        cache = tmp_path / "cache" / "models"
+        monkeypatch.setenv("ADIFIND_CACHE_DIR", str(cache))
+        monkeypatch.setattr(
+            model_downloader, "_bundled_model_path", lambda name: bundled, raising=False
+        )
+        monkeypatch.setattr(
+            model_downloader, "_download_with_progress",
+            lambda **kwargs: pytest.fail("A bundled model should not be downloaded"),
+        )
+
+        assert model_downloader.ensure_model("adipocyte", repo_id=DEFAULT_HF_REPO) == bundled
+        assert not cache.exists()
+
+    def test_cached_model_takes_precedence_over_bundled_model(self, monkeypatch, tmp_path):
+        import model_downloader
+        from model_registry import DEFAULT_HF_REPO, MODEL_FILENAMES
+
+        filename = MODEL_FILENAMES["adipocyte"]
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        cached = cache / filename
+        cached.write_bytes(b"cached checkpoint")
+        bundled = tmp_path / "bundled" / filename
+        bundled.parent.mkdir()
+        bundled.write_bytes(b"bundled checkpoint")
+        monkeypatch.setenv("ADIFIND_CACHE_DIR", str(cache))
+        monkeypatch.setattr(
+            model_downloader, "_bundled_model_path", lambda name: bundled, raising=False
+        )
+
+        assert model_downloader.ensure_model("adipocyte", repo_id=DEFAULT_HF_REPO) == cached
+
+    def test_cached_model_log_supports_windows_console_encoding(self, monkeypatch, tmp_path):
+        import model_downloader
+        from model_registry import MODEL_FILENAMES
+
+        cached = tmp_path / MODEL_FILENAMES["adipocyte"]
+        cached.write_bytes(b"checkpoint")
+        stream = EncodingConstrainedStream("cp1252")
+        handler = logging.StreamHandler(stream)
+        monkeypatch.setenv("ADIFIND_CACHE_DIR", str(tmp_path))
+        monkeypatch.setattr(model_downloader.logger, "handlers", [handler])
+        monkeypatch.setattr(model_downloader.logger, "propagate", False)
+        original_level = model_downloader.logger.level
+        model_downloader.logger.setLevel(logging.INFO)
+        try:
+            assert model_downloader.ensure_model("adipocyte") == cached
+            assert "Using cached adipocyte model" in stream.getvalue()
+        finally:
+            model_downloader.logger.setLevel(original_level)
+
+    def test_custom_repository_does_not_use_bundled_model(self, monkeypatch, tmp_path):
+        import model_downloader
+        from model_registry import MODEL_FILENAMES
+
+        bundled = tmp_path / "bundled" / MODEL_FILENAMES["adipocyte"]
+        bundled.parent.mkdir()
+        bundled.write_bytes(b"bundled checkpoint")
+        cache = tmp_path / "cache"
+        monkeypatch.setenv("ADIFIND_CACHE_DIR", str(cache))
+        monkeypatch.setattr(
+            model_downloader, "_bundled_model_path", lambda name: bundled, raising=False
+        )
+
+        def fake_download(**kwargs):
+            assert kwargs["repo_id"] == "custom/repo"
+            downloaded = kwargs["cache_dir"] / kwargs["filename"]
+            downloaded.write_bytes(b"custom checkpoint")
+            return downloaded
+
+        monkeypatch.setattr(model_downloader, "_download_with_progress", fake_download)
+
+        assert model_downloader.ensure_model("adipocyte", repo_id="custom/repo") == (
+            cache / MODEL_FILENAMES["adipocyte"]
+        )
+
+    def test_access_denied_error_is_clear(self, monkeypatch):
         import model_downloader
         from model_registry import MODEL_FILENAMES
 
@@ -477,12 +589,83 @@ class TestModelDownloader:
             monkeypatch.setenv("ADIFIND_CACHE_DIR", temp_dir)
             monkeypatch.setattr(model_downloader, "_download_with_progress", fake_download)
 
-            with pytest.raises(PermissionError, match="HF_TOKEN|private"):
+            with pytest.raises(PermissionError, match="denied"):
                 model_downloader.ensure_model(
                     "adipocyte",
                     checkpoint=MODEL_FILENAMES["adipocyte"],
-                    repo_id="private/repo",
+                    repo_id="custom/repo",
                 )
+
+    def test_download_all_models_requests_every_checkpoint(self, monkeypatch):
+        import model_downloader
+        from model_registry import MODEL_FILENAMES
+
+        calls = []
+        monkeypatch.setattr(model_downloader, "ensure_model", calls.append)
+
+        model_downloader.download_all_models()
+
+        assert calls == list(MODEL_FILENAMES)
+
+    def test_download_all_models_does_not_hide_failures(self, monkeypatch):
+        import model_downloader
+
+        calls = []
+
+        def fail_on_tumor(model_name):
+            calls.append(model_name)
+            if model_name == "tumor":
+                raise OSError("download failed")
+
+        monkeypatch.setattr(model_downloader, "ensure_model", fail_on_tumor)
+
+        with pytest.raises(OSError, match="download failed"):
+            model_downloader.download_all_models()
+
+        assert calls == ["adipocyte", "tumor"]
+
+
+class TestWheelBuild:
+    def test_empty_checkpoint_aborts_wheel_build(self, tmp_path):
+        import shutil
+
+        source = Path(__file__).resolve().parent.parent
+        project = tmp_path / "project"
+        project.mkdir()
+        for name in ("pyproject.toml", "README.md", "LICENSE", "setup.py"):
+            shutil.copy2(source / name, project / name)
+        shutil.copytree(
+            source / "code", project / "code",
+            ignore=shutil.ignore_patterns(
+                "__pycache__", "*.pyc", "*.log", "*.pth", "*.egg-info", "resolution_cache.json"
+            ),
+        )
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        (cache / "adifind_adipocyte.pth").touch()
+        output = tmp_path / "wheels"
+        env = os.environ.copy()
+        env["ADIFIND_CACHE_DIR"] = str(cache)
+        env["HTTPS_PROXY"] = "http://127.0.0.1:9"
+        env["HTTP_PROXY"] = "http://127.0.0.1:9"
+        env["NO_PROXY"] = ""
+        env.pop("PYTHONPATH", None)
+
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "pip", "wheel", "--no-index", "--no-deps",
+                "--no-build-isolation", "--no-cache-dir", "--wheel-dir", str(output), ".",
+            ],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+        assert result.returncode != 0
+        assert "Model checkpoint is missing or empty" in result.stdout + result.stderr
+        assert not list(output.glob("*.whl"))
+        assert not (project / "build").exists()
 
 
 # ================================================================
@@ -504,6 +687,8 @@ class TestCLI:
         assert "AdiFind" in result.stdout
 
     def test_version_flag(self):
+        from adifind import __version__
+
         result = subprocess.run(
             [sys.executable, "main.py", "--version"],
             capture_output=True,
@@ -511,6 +696,19 @@ class TestCLI:
             cwd=os.path.dirname(__file__),
         )
         assert result.returncode == 0
+        assert result.stdout.strip().endswith(__version__)
+
+    def test_module_version_flag(self):
+        from adifind import __version__
+
+        result = subprocess.run(
+            [sys.executable, "-m", "adifind", "--version"],
+            capture_output=True,
+            text=True,
+            cwd=os.path.dirname(__file__),
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip().endswith(__version__)
 
     def test_image_annotation_flags_parse_to_new_argument_names(self, monkeypatch):
         args = _parse_args(monkeypatch, "--save_image_annotation")
@@ -552,6 +750,52 @@ class TestCLI:
     def test_save_mode_rejects_unsupported_value(self, monkeypatch):
         with pytest.raises(SystemExit):
             _parse_args(monkeypatch, "--save_mode", "unsupported_legacy_mode")
+
+    def test_interim_tumor_arguments_parse(self, monkeypatch):
+        args = _parse_args(
+            monkeypatch,
+            "--tumor_segmentation",
+            "--tumor_pipeline", "interim_ensemble",
+            "--tumor_mask_policy", "sensitive",
+        )
+
+        assert args.tumor_pipeline == "interim_ensemble"
+        assert args.tumor_mask_policy == "sensitive"
+
+    def test_sensitive_policy_rejects_single_pass_pipeline(self, monkeypatch, tmp_path):
+        from argument_parser import validate_inputs
+
+        args = _parse_args(monkeypatch, "--tumor_segmentation", "--tumor_pipeline", "legacy_single",
+                           "--tumor_mask_policy", "sensitive")
+        slide = tmp_path / 'slide.svs'
+        slide.touch()
+        args.image_path = str(slide)
+        with pytest.raises(ValueError, match="requires --tumor_pipeline legacy or interim_ensemble"):
+            validate_inputs(args)
+
+    def test_tumor_annotations_imply_segmentation(self, monkeypatch, tmp_path):
+        from config import config
+        from configuration_manager import update_config_from_args
+
+        annotation_path = tmp_path / "reviewed.geojson"
+        annotation_path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+        args = _parse_args(monkeypatch, "--tumor_annotations", str(annotation_path))
+        update_config_from_args(args)
+
+        assert config.ENABLE_TUMOR_SEGMENTATION is True
+        assert config.TUMOR_ANNOTATIONS == str(annotation_path)
+
+    def test_unique_run_directories_stay_beneath_bound_root(self, tmp_path):
+        from main import _create_unique_run_directory
+
+        bound_root = tmp_path / "bound-output"
+        first = Path(_create_unique_run_directory(bound_root / "run_20260722_120000"))
+        second = Path(_create_unique_run_directory(bound_root / "run_20260722_120000"))
+
+        assert first == bound_root / "run_20260722_120000"
+        assert second == bound_root / "run_20260722_120000_2"
+        assert first.resolve().is_relative_to(bound_root.resolve())
+        assert second.resolve().is_relative_to(bound_root.resolve())
 
 
 class TestAcceleratedVisualization:
@@ -1256,6 +1500,15 @@ class TestRuntimeConfiguration:
         update_config_from_args(args)
 
         assert config.ENABLE_QUPATH_EXPORT is False
+
+    def test_gpu_id_is_available_to_preprocessing_workers(self, monkeypatch):
+        from config import config
+        from configuration_manager import update_config_from_args
+
+        args = _parse_args(monkeypatch, "--gpu_id", "2")
+        update_config_from_args(args)
+
+        assert config.GPU_ID == 2
 
     def test_disable_gpu_accel_turns_off_gpu_status_flags(self, monkeypatch):
         from config import config

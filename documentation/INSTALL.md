@@ -20,11 +20,15 @@ For a first-run walkthrough after setup, see [Quick Start](getting-started.md). 
 | HPC cluster | [Track C: Apptainer / Singularity (HPC)](#track-c-apptainer--singularity-hpc) |
 | Custom pip environment | [Manual Installation (pip)](#manual-installation-pip) |
 
+> **Models:** Standard wheels include all three model checkpoints (about 2.4 GiB). Building a wheel from source downloads them automatically unless they are already in `ADIFIND_CACHE_DIR`; allow sufficient disk space for the build. The Conda installers and container builds prepare the models automatically. For an editable pip install, run `adifind-download-models` after installation.
+
+> **Distributing wheels:** The current bundled wheel exceeds [GitHub's 2 GiB release-asset limit](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas) and [PyPI's default per-file limit](https://docs.pypi.org/project-management/storage-limits/). Use suitable external hosting or request a PyPI limit increase.
+
 ---
 
 ## Track A: Conda Environment
 
-The Conda path installs Python 3.10, PyTorch and torchvision with the repo's CUDA 12.1 package selection, OpenSlide Python bindings, NumPy/SciPy/Pandas/scikit-image/OpenCV/tifffile/Matplotlib/tqdm, Jupyter support, Detectron2 from Git, Hugging Face Hub, and editable AdiFind.
+The Conda path installs Python 3.10, PyTorch below 2.16 and torchvision with the repo's CUDA 12.1 package selection, OpenSlide Python bindings, NumPy/SciPy/Pandas/scikit-image/OpenCV/tifffile/Matplotlib/tqdm, Jupyter support, Detectron2 from Git, Hugging Face Hub, and AdiFind with its model checkpoints.
 
 Both convenience scripts resolve the repository root automatically, check for `conda` and `git`, and run lightweight post-install validation after creating the environment.
 
@@ -130,7 +134,7 @@ cd adifind
 .\install.bat
 ```
 
-`install.bat` is a thin wrapper around `conda env create -f environment.yml`, so it has the same Windows prerequisites as the direct Conda command.
+`install.bat` creates the Conda environment, checks the model checkpoints, and runs validation, so it has the same Windows prerequisites as the direct Conda command.
 
 When the script completes, activate the environment:
 
@@ -163,7 +167,7 @@ $env:OPENSLIDE_PATH = "C:\OpenSlide\bin"
 set "OPENSLIDE_PATH=C:\OpenSlide\bin"
 ```
 
-If you want to use local model directories or an authenticated [Hugging Face](https://huggingface.co/docs/huggingface_hub/main/en/guides/cli) download on Windows, use the PowerShell or `cmd.exe` examples in [Model Configuration](#model-configuration).
+If you want to use local model directories on Windows, use the PowerShell or `cmd.exe` examples in [Model Configuration](#model-configuration).
 
 #### Windows fallback if Detectron2 source build fails
 
@@ -301,17 +305,17 @@ apptainer run \
 
 ### Shared cache for offline nodes
 
-Run the pre-cache step only on a machine that has internet access and Hugging Face access to the model repo.
+Run the pre-cache step on a machine with internet access to download the checkpoints.
 
 ```bash
-export ADIFIND_CACHE_DIR=/shared/project/adifind_models
-apptainer exec adifind.sif python -c "from model_downloader import ensure_all_models; ensure_all_models()"
+export APPTAINERENV_ADIFIND_CACHE_DIR=/shared/project/adifind_models
+apptainer exec adifind.sif adifind-download-models
 ```
 
 On compute nodes, bind the same cache location and reuse it:
 
 ```bash
-export ADIFIND_CACHE_DIR=/shared/project/adifind_models
+export APPTAINERENV_ADIFIND_CACHE_DIR=/shared/project/adifind_models
 
 apptainer run --nv \
     --bind /shared/project/adifind_models:/shared/project/adifind_models \
@@ -375,24 +379,26 @@ Use your distribution's package manager for equivalent OpenSlide packages on oth
 
 #### 4. Install PyTorch
 
-Choose one PyTorch command for your machine:
+Choose one PyTorch command for your machine. The tested versions below retain
+the TorchScript API required by Detectron2 and fvcore. Other GPU-compatible
+versions below 2.16 may also work but should be validated with Detectron2.
 
 ```bash
 # CUDA 12.1
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+pip install torch==2.3.0 torchvision==0.18.0 --index-url https://download.pytorch.org/whl/cu121
 
 # CUDA 11.8
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+pip install torch==2.3.0 torchvision==0.18.0 --index-url https://download.pytorch.org/whl/cu118
 
 # CPU only
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install torch==2.3.0 torchvision==0.18.0 --index-url https://download.pytorch.org/whl/cpu
 ```
 
 #### 5. Install Detectron2 and AdiFind
 
 ```bash
 pip install 'git+https://github.com/facebookresearch/detectron2.git'
-pip install -e .
+pip install .
 ```
 
 #### 6. Validate the Linux pip install
@@ -444,29 +450,36 @@ set "OPENSLIDE_PATH=C:\OpenSlide\bin"
 Choose the PyTorch command that matches your CUDA or CPU setup:
 
 ```bash
-# CUDA 12.1
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+# CUDA 12.1; matches the Detectron2 wheel example below
+pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cu121
 
 # CUDA 11.8
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cu118
 
 # CPU only
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cpu
 ```
 
 Install a prebuilt Detectron2 wheel that matches the PyTorch and CUDA stack you selected. This example is for PyTorch `cu121` with a `torch 2.1` wheel source:
 
 ```bash
 pip install detectron2 -f https://dl.fbaipublicfiles.com/detectron2/wheels/cu121/torch2.1/index.html
-pip install -e .
+pip install .
 ```
 
 Treat the `cu121` example as one matching combination, not as a universal command.
 
+For development, `pip install -e .` keeps the source editable but does not bundle
+the checkpoints. Run `adifind-download-models` afterward to cache all three.
+
+If an older pre-release installation reports version `16.0.0`, install the new
+source checkout or wheel explicitly. Version-based package-index upgrades rank
+`1.0.1` below `16.0.0` and may otherwise keep the old installation.
+
 ### Optional pip dependencies
 
 ```bash
-pip install cupy-cuda12x
+pip install "cupy-cuda12x>=12,<14"
 pip install slideio
 pip install -e ".[notebook]"
 ```
@@ -475,7 +488,11 @@ pip install -e ".[notebook]"
 
 ## Model Configuration
 
-By default, AdiFind uses the canonical checkpoints from Hugging Face and caches them locally when download access is available. The current Hugging Face repo is private, so unauthenticated users should point AdiFind at local canonical checkpoint directories instead.
+Standard wheels include all three canonical checkpoints. An existing model cache takes precedence over bundled checkpoints; local model directories can also override them. If a checkpoint is unavailable, AdiFind downloads it automatically when that model is first needed.
+
+When building a wheel, set `ADIFIND_CACHE_DIR` to reuse existing checkpoints.
+Otherwise, the build downloads them into a temporary cache that is removed when
+the build completes.
 
 Set only the variables you need for your setup.
 
@@ -487,7 +504,6 @@ $env:ADIFIND_TUMOR_MODEL_DIR = "C:\path\to\tumor"
 $env:ADIFIND_TISSUE_MODEL_DIR = "C:\path\to\tissue"
 $env:ADIFIND_CACHE_DIR = "C:\path\to\cache"
 $env:ADIFIND_HF_REPO = "your-org/your-model-repo"
-$env:HF_TOKEN = "your-hugging-face-token"
 ```
 
 ### Windows `cmd.exe`
@@ -498,7 +514,6 @@ set "ADIFIND_TUMOR_MODEL_DIR=C:\path\to\tumor"
 set "ADIFIND_TISSUE_MODEL_DIR=C:\path\to\tissue"
 set "ADIFIND_CACHE_DIR=C:\path\to\cache"
 set "ADIFIND_HF_REPO=your-org/your-model-repo"
-set "HF_TOKEN=your-hugging-face-token"
 ```
 
 ### Linux
@@ -509,7 +524,6 @@ export ADIFIND_TUMOR_MODEL_DIR=/path/to/tumor
 export ADIFIND_TISSUE_MODEL_DIR=/path/to/tissue
 export ADIFIND_CACHE_DIR=/path/to/cache
 export ADIFIND_HF_REPO=your-org/your-model-repo
-export HF_TOKEN=your-hugging-face-token
 ```
 
 Each directory must contain the canonical filename for that model:
@@ -592,14 +606,15 @@ python -m pip install "setuptools<82"
 
 This is a Detectron2 compatibility issue with recent setuptools releases, not a model-weights or slide-format issue. New installs from the provided environment and container files already include this guard.
 
-### Model download fails (private Hugging Face repo / firewall / proxy)
+### Model download fails (network, proxy, or repository access)
 
-The Hugging Face model repo is currently private, so unauthenticated download failures are expected.
+The standard installers pre-download all three checkpoints; retry a download with:
 
-To keep a native install working without Docker:
+```bash
+adifind-download-models
+```
 
-- set `HF_TOKEN` or run `huggingface-cli login` using the [Hugging Face CLI auth docs](https://huggingface.co/docs/huggingface_hub/main/en/guides/cli) if you have access to the repo and a [user access token](https://huggingface.co/settings/tokens)
-- or place the canonical checkpoint files in local model directories and set `ADIFIND_*_MODEL_DIR`
+If the download still fails, check internet, proxy, firewall, and repository settings. Local canonical checkpoint directories can also be selected with `ADIFIND_*_MODEL_DIR`.
 
 Required canonical filenames:
 

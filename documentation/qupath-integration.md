@@ -8,11 +8,31 @@ AdiFind exports detection results as GeoJSON annotations compatible with [QuPath
 
 ## What Gets Exported
 
-Each detected adipocyte is exported as a polygon annotation in GeoJSON format with:
+Each adipocyte with valid geometry is exported as one annotation in GeoJSON format with:
 
-- geometry: the adipocyte boundary polygon
+- geometry: a `Polygon`, or one `MultiPolygon` containing disconnected parts of the same adipocyte
 - classification: `"Adipocyte"` by default
-- measurements: area in square microns when measurement export is enabled
+- identity: `adipocyte_id`, matching `Adipocyte_ID` in the adipocyte information CSV
+- measurements: numeric CSV fields, including physical area, centroids, grid ID, closest tumor ID, and available tumor distances when measurement export is enabled
+- metadata: text CSV fields, including distance bins and mask provenance
+
+Measurements use the same field names and values as the CSV, including extended properties when requested. `Distance_To_Closest_Tumour` and signed edge distances are in micrometers. Signed distances are negative inside the tumor and positive outside. Unavailable numeric measurements are omitted; valid negative signed distances and the CSV's existing unsigned missing-value sentinels are preserved. Legacy lowercase `area_pixels`, `centroid_x`, `centroid_y`, and `adipocyte_id` properties remain available.
+
+Invalid contours can still prevent an adipocyte from being exported. The file's `adifind_export.skipped_adipocytes` object records skipped IDs and reasons, and the run log reports the skips. For valid geometry, each adipocyte ID appears once, including when its outline has disconnected parts.
+
+### Optional tumor annotations
+
+The main GeoJSON contains adipocyte annotations by default. To include tumor outlines alongside them:
+
+```bash
+adifind slide.svs --tumor_segmentation --include_tumor_in_qupath
+```
+
+Tumors are separate annotation objects classified as **Tumor**. Each tumor annotation includes its `tumor_id`, also available as the numeric `Tumour_ID` measurement. Tumor annotation IDs match adipocyte `Closest_Tumour_ID` measurements. Tumor annotations also retain mask source and QC metadata.
+
+Tumor geometry comes from the mask used for distance analysis, preserves polygon holes and instance IDs, and is scaled to level-0 slide coordinates. Its precision remains that of the tumor analysis grid. A tumor-only GeoJSON can be written when tumor inclusion is enabled and no adipocytes are detected.
+
+The flag requires an enabled tumor workflow and does not itself enable analysis or override disabled QuPath output. Adipocyte distance measurements are included whenever available, independently of this flag. Existing separate tumor GeoJSON files retain their current behavior.
 
 ---
 
@@ -46,11 +66,20 @@ adifind_results_{name}_{timestamp}/
       "type": "Feature",
       "geometry": {
         "type": "Polygon",
-        "coordinates": [[[x1, y1], [x2, y2], [x3, y3]]]
+        "coordinates": [[[10, 10], [20, 10], [20, 20], [10, 10]]]
       },
       "properties": {
+        "objectType": "annotation",
+        "name": "Adipocyte_1",
         "classification": {"name": "Adipocyte"},
-        "measurements": {"Area_Microns_Squared": 1850.3}
+        "adipocyte_id": 1,
+        "measurements": {
+          "Adipocyte_ID": 1,
+          "Area_Microns_Squared": 1850.3,
+          "Closest_Tumour_ID": 2,
+          "Distance_To_Closest_Tumour": 150.0
+        },
+        "metadata": {"Distance_Bin": "Medium"}
       }
     }
   ]
@@ -65,6 +94,7 @@ adifind_results_{name}_{timestamp}/
 |:-------|:--------|:------------|
 | `ENABLE_QUPATH_EXPORT` | `True` | Enable QuPath GeoJSON export |
 | `SAVE_QUPATH_GEOJSON` | `True` | Save GeoJSON output |
+| `INCLUDE_TUMOR_IN_QUPATH` | `False` | Runtime opt-in set by `--include_tumor_in_qupath`; reset to off when omitted from a new run |
 | `SAVE_QUPATH_SCRIPT` | `True` | Reserved compatibility setting; Groovy script export is not implemented in the current runtime path |
 | `QUPATH_ANNOTATION_CLASS` | `"Adipocyte"` | Classification name for exported annotations |
 | `INCLUDE_MEASUREMENTS_IN_QUPATH` | `True` | Include measurement properties in the GeoJSON |

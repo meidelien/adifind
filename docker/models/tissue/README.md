@@ -2,7 +2,7 @@
 
 ## Optional File
 
-Place the following file in this directory if you want to bundle the tissue-guidance model into a Docker image:
+The Docker build downloads this checkpoint automatically. To seed a build with a local copy, place:
 
 - **`adifind_tissue_guidance.pth`** - The canonical AdiFind tissue-guidance checkpoint
 
@@ -11,7 +11,7 @@ Place the following file in this directory if you want to bundle the tissue-guid
 - This model is **optional**.
 - The file must keep the canonical name `adifind_tissue_guidance.pth`.
 - Legacy checkpoint filenames are not supported.
-- If you do not bundle the file, AdiFind will try to download it when tissue guidance is requested. The current model repo is private, so no-token runs should bundle or mount the canonical file instead.
+- If this file is not bundled, it is downloaded automatically during image build.
 
 ## After Adding the Model
 
