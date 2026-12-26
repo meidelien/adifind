@@ -1572,6 +1572,7 @@ class TestRuntimeConfiguration:
         assert config.ENABLE_GPU_LABEL_MAPPING is False
 
     def test_banner_shows_disabled_runtime_settings(self, monkeypatch, capsys):
+        from adifind import __version__
         from configuration_manager import update_config_from_args
         from main import display_startup_banner
 
@@ -1583,6 +1584,7 @@ class TestRuntimeConfiguration:
         display_startup_banner()
         output = _strip_ansi(capsys.readouterr().out)
 
+        assert f"Version {__version__}" in output
         assert "Tumor segmentation : disabled" in output
         assert "Tissue-Guidance    : disabled" in output
         assert "GPU inference      : enabled" in output

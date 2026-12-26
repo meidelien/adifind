@@ -37,7 +37,7 @@ from config import (
 )
 
 # Import new modular utilities
-from argument_parser import parse_arguments, validate_inputs, get_image_files
+from argument_parser import get_adifind_version, get_image_files, parse_arguments, validate_inputs
 from logging_utils import setup_logging, enable_console_logging
 from configuration_manager import update_config_from_args
 from model_registry import TUMOR_PIPELINE_VERSIONS
@@ -531,7 +531,7 @@ def display_startup_banner():
          *logo_lines,
         "",
         "                \033[1;34mAdipocyte\033[0m \033[1;32mDetection & Analysis\033[0m",
-        "                 \033[0;33mVersion 1.0 - April 2026\033[0m",
+        f"                 \033[0;33mVersion {get_adifind_version()}\033[0m",
         "              \033[1;34mhttps://github.com/meidelien/AdiFind\033[0m",
         "                \033[1;35mDeveloped by Martin Eide Lien\033[0m",
         "                 \033[1;36mUniversity of Bergen, Norway\033[0m",

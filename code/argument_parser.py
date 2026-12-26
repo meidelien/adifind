@@ -11,7 +11,7 @@ from pathlib import Path
 from model_registry import TUMOR_PIPELINE_VERSIONS
 
 
-def _get_version():
+def get_adifind_version():
     """Read the application version without importing heavyweight modules."""
     source_path = Path(__file__).resolve().parent / "adifind.py"
     try:
@@ -38,7 +38,7 @@ VALID_IMAGE_EXTENSIONS = {
 def parse_arguments(argv=None):
     """Parse an explicit argument list or the process command line."""
     parser = argparse.ArgumentParser(description='AdiFind: Advanced Adipocyte Detection in WSI')
-    parser.add_argument('--version', action='version', version=f'%(prog)s {_get_version()}')
+    parser.add_argument('--version', action='version', version=f'%(prog)s {get_adifind_version()}')
     
     parser.add_argument('image_path', type=str, nargs='?', help='Path to the whole slide image or directory containing images')
     parser.add_argument('--output_dir', type=str, default=None, 
@@ -306,6 +306,7 @@ def validate_inputs(args):
 
 
 __all__ = [
+    'get_adifind_version',
     'parse_arguments',
     'validate_inputs',
     'get_image_files',
