@@ -172,7 +172,7 @@ adifind slide.svs --output_dir reviewed-results \
     --tumor_annotations reviewed_tumour.geojson
 ```
 
-Reviewed polygons, multipolygons, and holes are rasterized at the distance-analysis resolution. These distances are tagged `expert_geojson` with QC status `reviewed_external`. Until representative slides have expert annotations for quantitative calibration, use the reviewed GeoJSON rather than an automatic interim mask for final cohort measurements.
+Reviewed polygons, multipolygons, and holes are rasterized on both the thumbnail and distance-analysis grids. A region keeps the same ID across the tumor CSV, adipocyte distances, and QuPath annotations even when another region disappears on one grid. When a region appears only on the analysis grid, its CSV area and centroid come from that grid and are expressed in thumbnail pixel units. These distances are tagged `expert_geojson` with QC status `reviewed_external`. Until representative slides have expert annotations for quantitative calibration, use the reviewed GeoJSON rather than an automatic interim mask for final cohort measurements.
 
 Use [Output Reference](output-reference.md) for the exact file and schema behavior, and [Configuration](configuration.md) for the tumor-related thresholds and output controls.
 

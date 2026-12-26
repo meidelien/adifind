@@ -169,19 +169,26 @@ def _label_binary_tumor_mask(binary_mask):
     return labelled.astype(np.uint16, copy=False), int(component_count)
 
 
-def _summarize_labelled_tumor_mask(label_mask):
+def _summarize_labelled_tumor_mask(label_mask, fallback_mask=None):
     """Return areas and centroids in the coordinate system of ``label_mask``."""
     tumor_areas = []
     tumor_centroids = []
-    for tumor_id in np.unique(label_mask):
-        tumor_id = int(tumor_id)
+    tumor_ids = np.unique(label_mask)
+    if fallback_mask is not None:
+        tumor_ids = np.union1d(tumor_ids, np.unique(fallback_mask))
+        scale_x = label_mask.shape[1] / fallback_mask.shape[1]
+        scale_y = label_mask.shape[0] / fallback_mask.shape[0]
+    for tumor_id in tumor_ids:
         if tumor_id <= 0:
             continue
-        component = label_mask == tumor_id
-        area = int(np.count_nonzero(component))
-        ys, xs = np.nonzero(component)
-        tumor_areas.append(area)
-        tumor_centroids.append((float(np.mean(xs)), float(np.mean(ys))))
+        ys, xs = np.nonzero(label_mask == tumor_id)
+        if xs.size:
+            tumor_areas.append(xs.size)
+            tumor_centroids.append((float(xs.mean()), float(ys.mean())))
+        else:
+            ys, xs = np.nonzero(fallback_mask == tumor_id)
+            tumor_areas.append(xs.size * scale_x * scale_y)
+            tumor_centroids.append((float(xs.mean()) * scale_x, float(ys.mean()) * scale_y))
     return tumor_areas, tumor_centroids
 
 
@@ -349,43 +356,57 @@ def _iter_geojson_polygons(geometry):
         yield from coordinates
 
 
-def _rasterize_geojson_features(features, target_shape, full_shape, allowed_classifications=None):
-    """Rasterize Polygon/MultiPolygon tumour features while preserving holes."""
-    labels = np.zeros(target_shape, dtype=np.uint16)
+def _rasterize_geojson_feature(polygons, target_shape, full_shape):
+    mask = np.zeros(target_shape, dtype=np.uint8)
+    for polygon in polygons:
+        if not polygon:
+            continue
+        exterior = _scale_geojson_ring(polygon[0], target_shape, full_shape)
+        if exterior is None:
+            continue
+        cv2.fillPoly(mask, [exterior], 1)
+        for hole in polygon[1:]:
+            hole_points = _scale_geojson_ring(hole, target_shape, full_shape)
+            if hole_points is not None:
+                cv2.fillPoly(mask, [hole_points], 0)
+    return mask
+
+
+def _rasterize_geojson_features(features, thumbnail_shape, analysis_shape, full_shape):
+    """Assign one ID per tumour feature across both grids, preserving holes."""
+    thumbnail_labels = np.zeros(thumbnail_shape, dtype=np.uint16)
+    analysis_labels = np.zeros(analysis_shape, dtype=np.uint16)
     next_label = 1
     for feature in features:
-        properties = feature.get('properties', {}) if isinstance(feature, dict) else {}
+        if not isinstance(feature, dict):
+            continue
+        properties = feature.get('properties', {})
         classification = properties.get('classification', {}) if isinstance(properties, dict) else {}
         classification_name = (
             classification.get('name', '') if isinstance(classification, dict) else ''
         )
         if classification_name:
             normalized_name = str(classification_name).strip().casefold()
-            if allowed_classifications is not None:
-                if normalized_name not in {name.casefold() for name in allowed_classifications}:
-                    continue
-            elif not normalized_name.startswith(('tumor', 'tumour')):
+            if not normalized_name.startswith(('tumor', 'tumour')):
                 # In particular, do not silently promote "Possible tumour" review aids.
                 continue
-        feature_mask = np.zeros(target_shape, dtype=np.uint8)
-        for polygon in _iter_geojson_polygons(feature.get('geometry', {})):
-            if not polygon:
-                continue
-            exterior = _scale_geojson_ring(polygon[0], target_shape, full_shape)
-            if exterior is None:
-                continue
-            cv2.fillPoly(feature_mask, [exterior], 1)
-            for hole in polygon[1:]:
-                hole_points = _scale_geojson_ring(hole, target_shape, full_shape)
-                if hole_points is not None:
-                    cv2.fillPoly(feature_mask, [hole_points], 0)
-        assign = (feature_mask > 0) & (labels == 0)
-        if np.any(assign):
-            if next_label > np.iinfo(np.uint16).max:
-                raise ValueError("Tumor annotation file contains too many polygon features")
-            labels[assign] = next_label
-            next_label += 1
-    return labels
+        polygons = tuple(_iter_geojson_polygons(feature.get('geometry', {})))
+        if not polygons:
+            continue
+        thumbnail_mask = _rasterize_geojson_feature(polygons, thumbnail_shape, full_shape)
+        analysis_mask = _rasterize_geojson_feature(polygons, analysis_shape, full_shape)
+        # Earlier features keep overlapping pixels. A feature only needs to
+        # survive on one grid to reserve its ID on both.
+        thumbnail_pixels = (thumbnail_mask > 0) & (thumbnail_labels == 0)
+        analysis_pixels = (analysis_mask > 0) & (analysis_labels == 0)
+        if not (thumbnail_pixels.any() or analysis_pixels.any()):
+            continue
+        if next_label > np.iinfo(np.uint16).max:
+            raise ValueError("Tumor annotation file contains too many polygon features")
+        thumbnail_labels[thumbnail_pixels] = next_label
+        analysis_labels[analysis_pixels] = next_label
+        next_label += 1
+    return thumbnail_labels, analysis_labels
 
 
 def load_reviewed_tumor_annotations(
@@ -413,15 +434,15 @@ def load_reviewed_tumor_annotations(
     if not isinstance(features, list):
         raise ValueError("Tumor annotation GeoJSON has no features list")
 
-    thumbnail_labels = _rasterize_geojson_features(features, thumbnail_shape, full_shape)
     analysis_shape = (
         max(1, int(full_shape[0]) // int(analysis_downsample)),
         max(1, int(full_shape[1]) // int(analysis_downsample)),
     )
-    analysis_labels = _rasterize_geojson_features(features, analysis_shape, full_shape)
+    thumbnail_labels, analysis_labels = _rasterize_geojson_features(
+        features, thumbnail_shape, analysis_shape, full_shape)
     from optimizations.label_projection import project_tumor_labels
     fullres_labels = project_tumor_labels(analysis_labels, full_shape)
-    tumor_areas, tumor_centroids = _summarize_labelled_tumor_mask(thumbnail_labels)
+    tumor_areas, tumor_centroids = _summarize_labelled_tumor_mask(thumbnail_labels, analysis_labels)
     return (
         thumbnail_labels,
         analysis_labels,
@@ -1009,7 +1030,8 @@ def optimized_compute_adipocyte_distances(mask_areas, full_mask, tumor_mask_anal
 # ================================================================
 
 def save_tumor_csv(output_dir, image_name, num_tumors, tumor_areas, tumor_centroids, mpp,
-                   tumor_mask=None, full_shape=None, grid_size_microns=None, area_mpp_xy=None):
+                   tumor_mask=None, full_shape=None, grid_size_microns=None, area_mpp_xy=None,
+                   *, fallback_mask=None):
     """
     Save tumor detection results to CSV.
     
@@ -1023,6 +1045,7 @@ def save_tumor_csv(output_dir, image_name, num_tumors, tumor_areas, tumor_centro
         tumor_mask: Labelled mask in the coordinate system of the tumor measurements
         full_shape: Level-0 image shape, required with tumor_mask for grid overlap
         grid_size_microns: Run's configured grid size; defaults to the current config
+        fallback_mask: Analysis labels for reviewed regions missing from tumor_mask
     """
     import csv
     
@@ -1040,6 +1063,12 @@ def save_tumor_csv(output_dir, image_name, num_tumors, tumor_areas, tumor_centro
                           if grid_size_microns is None else grid_size_microns)
         tumor_grids = grid_ids_by_label(tumor_mask, grid)
         tumor_ids = [int(tid) for tid in np.unique(tumor_mask) if tid > 0]
+        if fallback_mask is not None:
+            missing_ids = np.setdiff1d(np.unique(fallback_mask), [0, *tumor_ids])
+            if missing_ids.size:
+                fallback_grids = grid_ids_by_label(fallback_mask, grid)
+                tumor_grids.update({int(tid): fallback_grids.get(tid, []) for tid in missing_ids})
+                tumor_ids = sorted([*tumor_ids, *map(int, missing_ids)])
     
     csv_path = os.path.join(output_dir, f"{image_name}_tumor_results.csv")
     

@@ -1451,7 +1451,8 @@ def process_single_image(image_path, args, output_dir):
                     output_dir, image_name, num_tumors, csv_areas, csv_centroids, mpp,
                     tumor_mask=tumor_mask_thumbnail, full_shape=full_shape,
                     grid_size_microns=config.GRID_CELL_SIZE_MICRONS,
-                    area_mpp_xy=tumor_slide_mpp if manual_decision is not None else None)
+                    area_mpp_xy=tumor_slide_mpp if manual_decision is not None else None,
+                    fallback_mask=tumor_mask_analysis if tumor_mask_source == 'expert_geojson' else None)
 
             # Free tumor model from GPU — only the adipocyte model should remain
             if tumor_predictor is not None:

@@ -66,6 +66,61 @@ def test_tumor_annotation_ids_match_nearest_tumor_assignments():
     assert set(closest_ids.values()) == {f['properties']['tumor_id'] for f in features} == set(range(1, 6))
 
 
+@pytest.mark.parametrize('thumbnail_shape,analysis_downsample', [((100, 100), 160), ((10, 10), 16)])
+def test_reviewed_tumor_ids_survive_a_region_missing_on_one_grid(
+        tmp_path, monkeypatch, thumbnail_shape, analysis_downsample):
+    from tumor_detection import (
+        config, load_reviewed_tumor_annotations, optimized_compute_adipocyte_distance_metrics,
+        save_tumor_csv,
+    )
+
+    def square(start, end):
+        return [[start, start], [end, start], [end, end], [start, end], [start, start]]
+
+    # The small hole and its exterior collapse onto the same coarse pixel.
+    regions = [[square(90, 200), square(110, 170)], [square(350, 1550)]]
+    annotation_path = tmp_path / 'reviewed.geojson'
+    annotation_path.write_text(json.dumps({
+        'type': 'FeatureCollection',
+        'features': [
+            {'type': 'Feature', 'properties': {'classification': {'name': 'Tumor'}},
+             'geometry': {'type': 'Polygon', 'coordinates': rings}}
+            for rings in regions
+        ],
+    }), encoding='utf-8')
+    full_shape = (1600, 1600)
+    thumbnail, analysis, fullres, count, areas, centroids = load_reviewed_tumor_annotations(
+        annotation_path, thumbnail_shape, full_shape, analysis_downsample)
+    fine, coarse = (thumbnail, analysis) if thumbnail.shape[0] == 100 else (analysis, thumbnail)
+    assert set(np.unique(fine)) == {0, 1, 2}
+    assert set(np.unique(coarse)) == {0, 2}
+    assert fullres[1350, 1350] == 2
+    assert count == 2
+
+    save_tumor_csv(tmp_path, 'reviewed', count, areas, centroids, 1.0,
+                   tumor_mask=thumbnail, fallback_mask=analysis, full_shape=full_shape)
+    with (tmp_path / 'reviewed_tumor_results.csv').open(newline='', encoding='utf-8') as file:
+        tumor_rows = {int(row['tumor_id']): row for row in csv.DictReader(file)}
+    assert set(tumor_rows) == {1, 2}
+    thumbnail_scale = thumbnail.shape[0] / fine.shape[0]
+    assert float(tumor_rows[1]['area_pixels']) == pytest.approx(24 * thumbnail_scale ** 2)
+    assert float(tumor_rows[1]['centroid_x']) == pytest.approx(9 * thumbnail_scale)
+    assert float(tumor_rows[2]['centroid_x']) > float(tumor_rows[1]['centroid_x'])
+    assert int(tumor_rows[1]['grid_count']) > 0
+
+    monkeypatch.setattr(config, 'USE_CUPY', False)
+    cells = np.zeros(full_shape, dtype=np.uint32)
+    cells[1300:1450, 1300:1450] = 1
+    distances, closest_ids = optimized_compute_adipocyte_distance_metrics(
+        {1: 22500}, cells, analysis, 1.0, full_shape)
+    assert distances == {1: 0}
+    assert closest_ids == {1: 2}
+    qupath_ids = {f['properties']['tumor_id']
+                  for f in visualization.iter_qupath_tumor_features(analysis, full_shape)}
+    assert closest_ids[1] in qupath_ids
+    assert qupath_ids <= tumor_rows.keys()
+
+
 def test_binary_masks_use_eight_connectivity_and_explicit_ids_are_preserved():
     mask = np.array([[1, 0], [0, 1]], np.uint8)
     assert tumor_instance_labels(mask).max() == 1  # Legacy binary: 8-connected.

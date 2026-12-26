@@ -13,6 +13,7 @@ from typing import List, Dict, Optional, Tuple
 import pandas as pd
 from dataclasses import dataclass, asdict
 from config import config
+from configuration_manager import resolve_label_storage_options
 from model_registry import TUMOR_PIPELINE_VERSIONS
 
 
@@ -330,6 +331,7 @@ class BatchProcessor:
         """Get current configuration snapshot."""
         from config import config, paths
         tumor_pipeline = getattr(self.args, 'tumor_pipeline', config.TUMOR_PIPELINE)
+        label_storage, label_cache_mb = resolve_label_storage_options(self.args)
         
         return {
             'MIN_ADIPOCYTE_AREA_MICRONS': config.MIN_ADIPOCYTE_AREA_MICRONS,
@@ -339,8 +341,8 @@ class BatchProcessor:
             'MERGE_IOU_THRESHOLD': config.MERGE_IOU_THRESHOLD,
             'CONFIDENCE_THRESHOLD': config.CONFIDENCE_THRESHOLD,
             'TILE_EDGE_POLICY': getattr(self.args, 'tile_edge_policy', config.TILE_EDGE_POLICY),
-            'LABEL_STORAGE': getattr(self.args, 'label_storage', None) or config.LABEL_STORAGE,
-            'LABEL_CACHE_MB': getattr(self.args, 'label_cache_mb', None) or config.LABEL_CACHE_MB,
+            'LABEL_STORAGE': label_storage,
+            'LABEL_CACHE_MB': label_cache_mb,
             'COMPACT_LABEL_THRESHOLD_PIXELS': config.COMPACT_LABEL_THRESHOLD_PIXELS,
             'COMPACT_LABEL_RAM_THRESHOLD_GIB': config.COMPACT_LABEL_RAM_THRESHOLD_GIB,
             'SCALING_FACTOR': config.SCALING_FACTOR,

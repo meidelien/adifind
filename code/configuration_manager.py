@@ -18,11 +18,22 @@ This ensures:
 """
 
 import logging
-from config import config
+from config import Config, config
 from model_registry import TUMOR_PIPELINE_VERSIONS
 
 
 VALID_ANNOTATED_IMAGE_SAVE_MODES = {'fast', 'balanced', 'high_quality'}
+
+
+def resolve_label_storage_options(args):
+    """Resolve the run's storage and cache settings from its own arguments."""
+    storage = getattr(args, 'label_storage', None)
+    if storage is None:
+        explicit_memmap = (getattr(args, 'memmap_mask', False)
+                           and not getattr(args, 'low_memory', False))
+        storage = 'memmap' if explicit_memmap else Config.LABEL_STORAGE
+    cache_mb = getattr(args, 'label_cache_mb', None)
+    return storage, Config.LABEL_CACHE_MB if cache_mb is None else cache_mb
 
 
 def update_config_from_args(args):
@@ -249,23 +260,22 @@ def update_config_from_args(args):
     # If neither flag is set, use the default from config.py
     
     # Low-memory mode configuration
+    label_storage, label_cache_mb = resolve_label_storage_options(args)
+    if label_cache_mb < 1:
+        raise ValueError('--label_cache_mb must be at least 1')
+    config.LABEL_STORAGE = label_storage
+    config.LABEL_CACHE_MB = label_cache_mb
+    config.LOW_MEMORY_MODE = Config.LOW_MEMORY_MODE
+    config.USE_MEMMAP_MASK = Config.USE_MEMMAP_MASK
     if hasattr(args, 'low_memory') and args.low_memory:
         _enable_low_memory_mode()
         logging.info("\uD83D\uDCBE Low-memory mode enabled (for 64GB RAM systems)")
     elif hasattr(args, 'memmap_mask') and args.memmap_mask:
         config.USE_MEMMAP_MASK = True
-        config.LABEL_STORAGE = 'memmap'
         logging.info("\uD83D\uDCBE Memory-mapped mask storage enabled")
     else:
         # Auto-detect low memory systems
         _auto_detect_low_memory()
-
-    if getattr(args, 'label_storage', None) is not None:
-        config.LABEL_STORAGE = args.label_storage
-    if getattr(args, 'label_cache_mb', None) is not None:
-        if args.label_cache_mb < 1:
-            raise ValueError('--label_cache_mb must be at least 1')
-        config.LABEL_CACHE_MB = args.label_cache_mb
 
 
 def _enable_low_memory_mode():
@@ -322,5 +332,6 @@ def _auto_detect_low_memory():
 # ================================================================
 
 __all__ = [
+    'resolve_label_storage_options',
     'update_config_from_args'
 ]

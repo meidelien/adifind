@@ -207,3 +207,52 @@ def test_storage_cli_options_are_saved_in_batch_provenance(monkeypatch, storage)
     assert snapshot['LABEL_STORAGE'] == storage
     assert snapshot['LABEL_CACHE_MB'] == 8
     assert snapshot['COMPACT_LABEL_RAM_THRESHOLD_GIB'] == 128
+
+
+@pytest.mark.parametrize('first_run,first_backend', [
+    (['--label_storage', 'compact', '--label_cache_mb', '8'], CompactLabels),
+    (['--memmap_mask', '--label_cache_mb', '8'], np.memmap),
+    (['--low_memory'], np.memmap),
+])
+def test_storage_options_are_resolved_per_run(tmp_path, monkeypatch, first_run, first_backend):
+    import config as config_module
+    import configuration_manager
+    import core_processing
+    from argument_parser import parse_arguments
+    from batch_processing import BatchProcessor
+    from config import Config
+
+    config = Config()
+    monkeypatch.setattr(config_module, 'config', config)
+    monkeypatch.setattr(configuration_manager, 'config', config)
+    monkeypatch.setattr(core_processing, 'config', config)
+    monkeypatch.setattr(configuration_manager, '_auto_detect_low_memory', lambda: None)
+
+    monkeypatch.setattr(sys, 'argv', ['main.py', 'slide.svs', *first_run])
+    configuration_manager.update_config_from_args(parse_arguments())
+    mask, cleanup = core_processing.create_mask_array(10, 10, str(tmp_path))
+    try:
+        assert type(mask) is first_backend
+        expected_cache_mb = 8 if '--label_cache_mb' in first_run else Config.LABEL_CACHE_MB
+        assert config.LABEL_CACHE_MB == expected_cache_mb
+    finally:
+        cleanup()
+
+    monkeypatch.setattr(sys, 'argv', ['main.py', 'slide.svs', '--tile_edge_policy', 'legacy'])
+    args = parse_arguments()
+    processor = BatchProcessor.__new__(BatchProcessor)
+    processor.args = args
+    snapshot = processor._get_config_snapshot()
+    assert snapshot['LABEL_STORAGE'] == Config.LABEL_STORAGE
+    assert snapshot['LABEL_CACHE_MB'] == Config.LABEL_CACHE_MB
+
+    configuration_manager.update_config_from_args(args)
+    assert config.LABEL_STORAGE == Config.LABEL_STORAGE
+    assert config.LABEL_CACHE_MB == Config.LABEL_CACHE_MB
+    assert not config.LOW_MEMORY_MODE
+    assert not config.USE_MEMMAP_MASK
+    mask, cleanup = core_processing.create_mask_array(10, 10, str(tmp_path))
+    try:
+        assert type(mask) is np.ndarray
+    finally:
+        cleanup()
