@@ -34,10 +34,13 @@ brew install openslide
 
 **Symptom:** Compilation errors when installing Detectron2 from source
 
-**Solution:** Use prebuilt wheels instead of building from source:
-- Visit [Detectron2 installation docs](https://detectron2.readthedocs.io/en/latest/tutorials/install.html)
-- Download the wheel matching your PyTorch build and backend
-- Install with `pip install <wheel_file>.whl`
+**Solution**
+
+Check the [Windows build prerequisites](INSTALL.md#windows-prerequisites) and
+build from a Visual Studio Developer Command Prompt. For a CUDA build, check
+that the installed CUDA Toolkit matches your PyTorch build. If the native build
+remains blocked, use [Docker](INSTALL.md#track-b-docker) or the
+[Linux setup](INSTALL.md#track-a1-linux-conda-install-recommended) in WSL.
 
 ---
 

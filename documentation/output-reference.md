@@ -12,8 +12,8 @@ Each run creates a timestamped output directory:
 
 ```
 adifind_results_{slide_name}_{YYYYMMDD_HHMMSS}/
-├── {name}_adipocyte_results.csv              # Per-adipocyte measurements
-├── {name}_annotated_thumbnail.tiff           # Visual overlay of all detections
+├── adipocyte_information_{name}.csv         # Per-adipocyte measurements
+├── {name}_adifind_annotated.tiff              # Visual overlay of all detections
 ├── {name}_qupath_annotations.geojson         # QuPath-compatible annotations (if QuPath GeoJSON export is enabled)
 ├── {name}_summary_stats.json                 # Aggregate statistics
 ├── {name}_tumor_zone_overlay.tiff            # Tumor zone visualization (if tumor enabled)
@@ -56,7 +56,7 @@ counts are not calibrated probabilities. Upgraded results are tagged
 
 ## CSV Output — Per-Adipocyte Results
 
-**File:** `{name}_adipocyte_results.csv`
+**File:** `adipocyte_information_{name}.csv`
 
 This is the primary data output. Each row represents one detected adipocyte.
 
@@ -180,7 +180,7 @@ A cell is listed when it contains tumor-mask pixels. Holes and empty parts of a 
 
 ## Annotated Thumbnail — TIFF
 
-**File:** `{name}_annotated_thumbnail.tiff`
+**File:** `{name}_adifind_annotated.tiff`
 
 A downscaled version of the slide with all detected adipocytes outlined. The scale is controlled by `--annotated_scale` (default: 0.3 = 30% of full resolution).
 This file is omitted when annotated-image saving is disabled via `config.SAVE_ANNOTATED_IMAGE = False` or `--skip_image_annotation`.

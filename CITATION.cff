@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
-title: "Computer vision quantification of tumour-adipocyte architecture across obesity-associated cancers predicts breast cancer outcome"
+title: "Computer vision quantification of tumour-adipocyte architecture across obesity-associated cancers reveals a prognostic association in breast cancer"
 type: software
 authors:
   - family-names: "Lien"

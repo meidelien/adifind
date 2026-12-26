@@ -171,15 +171,7 @@ If you want to use local model directories on Windows, use the PowerShell or `cm
 
 #### Windows fallback if Detectron2 source build fails
 
-If `conda env create -f environment.yml` fails while building Detectron2 on Windows, stay on the non-Docker path and switch to [Manual Installation (pip)](#manual-installation-pip) below.
-
-For that fallback, install a prebuilt Detectron2 wheel that matches the PyTorch and CUDA stack you selected. The current example in this page is for PyTorch `cu121` with a `torch 2.1` wheel source:
-
-```bash
-pip install detectron2 -f https://dl.fbaipublicfiles.com/detectron2/wheels/cu121/torch2.1/index.html
-```
-
-If you choose a different PyTorch or CUDA combination, use the matching Detectron2 wheel instead of the `cu121` example above.
+If `conda env create -f environment.yml` fails while building Detectron2 on Windows, check the [build prerequisites](#detectron2-build-errors-on-windows) and retry. For a separate native Python environment, follow [Manual Windows pip install](#manual-windows-pip-install). If the native build remains blocked, use [Docker](#track-b-docker) or the [Linux setup](#track-a1-linux-conda-install-recommended) in WSL.
 
 ### Developer verification
 
@@ -450,7 +442,7 @@ set "OPENSLIDE_PATH=C:\OpenSlide\bin"
 Choose the PyTorch command that matches your CUDA or CPU setup:
 
 ```bash
-# CUDA 12.1; matches the Detectron2 wheel example below
+# CUDA 12.1
 pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cu121
 
 # CUDA 11.8
@@ -460,14 +452,16 @@ pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorc
 pip install torch==2.1.0 torchvision==0.16.0 --index-url https://download.pytorch.org/whl/cpu
 ```
 
-Install a prebuilt Detectron2 wheel that matches the PyTorch and CUDA stack you selected. This example is for PyTorch `cu121` with a `torch 2.1` wheel source:
+Build Detectron2 from source in a Visual Studio Developer Command Prompt with
+the selected Python environment active. For a CUDA build, install the CUDA
+Toolkit that matches your PyTorch build. The upstream prebuilt packages are for
+Linux. See the [Detectron2 installation guide](https://detectron2.readthedocs.io/en/latest/tutorials/install.html).
 
-```bash
-pip install detectron2 -f https://dl.fbaipublicfiles.com/detectron2/wheels/cu121/torch2.1/index.html
-pip install .
+```cmd
+python -m pip install "setuptools>=70.1,<82" "numpy<2" wheel
+python -m pip install --no-build-isolation "git+https://github.com/facebookresearch/detectron2.git"
+python -m pip install .
 ```
-
-Treat the `cu121` example as one matching combination, not as a universal command.
 
 For development, `pip install -e .` keeps the source editable but does not bundle
 the checkpoints. Run `adifind-download-models` afterward to cache all three.
@@ -586,15 +580,7 @@ If `conda env create -f environment.yml` fails during that step:
 1. Confirm that [Git for Windows](https://git-scm.com/download/win) is installed and available on `PATH`.
 2. Confirm that [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/), or Visual Studio with [Desktop development with C++](https://visualstudio.microsoft.com/vs/cplusplus/), is installed.
 3. Retry the Conda environment creation.
-4. If you still want a Windows native install without Docker, switch to the manual `pip` path above and install a prebuilt Detectron2 wheel that matches your PyTorch and CUDA selection.
-
-Example for a PyTorch `cu121` / `torch 2.1` combination:
-
-```bash
-pip install detectron2 -f https://dl.fbaipublicfiles.com/detectron2/wheels/cu121/torch2.1/index.html
-```
-
-Use a different Detectron2 wheel when your PyTorch or CUDA selection is different. For more detail, see [Troubleshooting](troubleshooting.md#detectron2-build-fails-windows).
+4. If the build still fails, see [Detectron2 troubleshooting](troubleshooting.md#detectron2-build-fails-windows).
 
 ### Missing `pkg_resources`
 

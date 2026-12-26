@@ -3,6 +3,8 @@ docker/models/**/*.pth
 docker/input/
 docker/output/
 /results
+/quickstart_output/
+/quickstart_batch_output/
 
 # Python bytecode and runtime-generated files
 __pycache__/

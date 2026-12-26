@@ -35,8 +35,8 @@ VALID_IMAGE_EXTENSIONS = {
 }
 
 
-def parse_arguments():
-    """Parse command line arguments."""
+def parse_arguments(argv=None):
+    """Parse an explicit argument list or the process command line."""
     parser = argparse.ArgumentParser(description='AdiFind: Advanced Adipocyte Detection in WSI')
     parser.add_argument('--version', action='version', version=f'%(prog)s {_get_version()}')
     
@@ -195,7 +195,7 @@ def parse_arguments():
     grid_group.add_argument('--hide_grid', action='store_true',
                            help='Hide analysis grid overlay on annotated images (default: shown)')
     
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     args.tumor_algorithm_version = TUMOR_PIPELINE_VERSIONS[args.tumor_pipeline]
     return args
 

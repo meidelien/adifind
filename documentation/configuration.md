@@ -315,6 +315,14 @@ For the CLI, `--save_qupath_annotation` and `--skip_qupath_annotation` override 
 | `INPLACE_LABEL_REMAPPING` | bool | `True` | Use in-place label remapping |
 | `PARALLEL_CHUNK_PROCESSING` | bool | `True` | Parallelize chunk processing |
 | `CHUNK_WORKERS` | int | `12` | Chunk-processing worker threads |
+| `LABEL_STORAGE` | string | `auto` | Select automatic, dense (`memory`), memory-mapped (`memmap`), or lossless compressed (`compact`) label storage with `--label_storage` |
+| `LABEL_CACHE_MB` | int | `64` | Decoded compact-label tile cache in MiB, with a minimum of 1. Set it per run with `--label_cache_mb` |
+
+With `auto`, final-raster analyses use compact storage for slides over 500 million
+pixels when total RAM is below 128 GiB or cannot be detected. Compact storage
+requires the `recover_internal` or `exclude_internal` tile-edge policy. The
+cache budget applies only to decoded label tiles. See [Compact label storage](compact-label-memory.md)
+for storage behavior, limits, and benchmarks.
 
 ### Low-memory mode
 

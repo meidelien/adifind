@@ -790,7 +790,7 @@ def _setup_probe_logging(verbose: bool):
 
 
 def _run_gpu_probe(args):
-    """Run staged GPU self-tests before the real desktop analysis starts."""
+    """Check GPU inference and optional acceleration before slide analysis."""
     current_stage = "startup"
 
     def _probe_fail(message: str, *, stage: Optional[str] = None, with_traceback: bool = False):
@@ -826,6 +826,7 @@ def _run_gpu_probe(args):
             elif stage == "gpu_inference":
                 _load_runtime_dependencies()
                 predictor = configure_adipocyte_model()
+                predictor([np.zeros((128, 128, 3), dtype=np.uint8)])
                 del predictor
                 flush_gpu_memory()
                 gc.collect()

@@ -4,6 +4,8 @@ Back to [Documentation Index](index.md)
 
 Use this page once AdiFind is installed and your environment is activated. If you still need setup instructions, start with [Installation Guide](INSTALL.md).
 
+To try the included slide or your own in Jupyter, open the [Quickstart notebook](../notebooks/quickstart.ipynb).
+
 ---
 
 ## Before You Begin
@@ -34,14 +36,15 @@ python code/main.py example_data/K106942.svs --tissue_guidance
 
 ## 2. Check the Output
 
-AdiFind writes a timestamped results directory:
+AdiFind writes the results in a per-slide folder under a timestamped directory.
 
 ```text
 adifind_results_K106942_YYYYMMDD_HHMMSS/
-|- K106942_adipocyte_results.csv
-|- K106942_annotated_thumbnail.tiff
-|- K106942_qupath_annotations.geojson
-`- K106942_summary_stats.json
+`- K106942_YYYYMMDD_HHMMSS/
+   |- adipocyte_information_K106942.csv
+   |- K106942_adifind_annotated.tiff
+   |- K106942_qupath_annotations.geojson
+   `- K106942_summary_stats.json
 ```
 
 Open the annotated TIFF for a quick visual check, inspect the CSV for per-cell measurements, and import the GeoJSON into QuPath if you want interactive review.

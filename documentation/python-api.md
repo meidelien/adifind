@@ -215,21 +215,16 @@ for r in results:
 
 ## Jupyter Notebook Integration
 
-A complete interactive quickstart notebook is provided at `notebooks/quickstart.ipynb`. It covers:
+The [Quickstart notebook](../notebooks/quickstart.ipynb) analyzes the included
+example slide or your own. It loads the checkpoints needed for the selected
+options and shows the annotated image, per-adipocyte measurements, and QuPath
+export. It also includes optional tumor and batch analysis.
 
-1. **Installation verification** — Check PyTorch, Detectron2, OpenSlide
-2. **Model download** — Ensure all three models are available
-3. **Single-image processing** — Full pipeline with configuration
-4. **Result visualization** — Annotated thumbnails, histograms, distance plots
-5. **CSV analysis** — Pandas-based exploration of per-adipocyte data
-6. **Batch processing** — Process multiple slides with comparative analysis
-
-To run the notebook:
+After installing AdiFind and Jupyter, launch it from the repository root.
 
 ```bash
 conda activate adifind
-pip install -e ".[notebook]"  # Ensure Jupyter extras are installed
-jupyter notebook notebooks/quickstart.ipynb
+python -m notebook notebooks/quickstart.ipynb
 ```
 
 ---

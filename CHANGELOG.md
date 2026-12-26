@@ -21,3 +21,8 @@ views and can change masks, areas, counts, and cell IDs compared with earlier
 versions. Use `--tile_edge_policy legacy` to retain the previous seam behavior.
 Physical slide borders and general segmentation errors are not changed by this
 option.
+
+Automatic tumor segmentation now combines eight views of the slide thumbnail.
+This can change tumor masks and adipocyte distances. Use
+`--tumor_pipeline legacy_single` to select the previous single-view tumor model
+workflow.
