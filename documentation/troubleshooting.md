@@ -34,10 +34,13 @@ brew install openslide
 
 **Symptom:** Compilation errors when installing Detectron2 from source
 
-**Solution:** Use prebuilt wheels instead of building from source:
-- Visit [Detectron2 installation docs](https://detectron2.readthedocs.io/en/latest/tutorials/install.html)
-- Download the wheel matching your PyTorch build and backend
-- Install with `pip install <wheel_file>.whl`
+**Solution**
+
+Check the [Windows build prerequisites](INSTALL.md#windows-prerequisites) and
+build from a Visual Studio Developer Command Prompt. For a CUDA build, check
+that the installed CUDA Toolkit matches your PyTorch build. If the native build
+remains blocked, use [Docker](INSTALL.md#track-b-docker) or the
+[Linux setup](INSTALL.md#track-a1-linux-conda-install-recommended) in WSL.
 
 ---
 
@@ -68,8 +71,18 @@ Then rerun the validation command or `--dry_run`.
 nvidia-smi  # Shows driver CUDA version
 
 # Reinstall PyTorch with correct CUDA
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+pip install torch==2.3.0 torchvision==0.18.0 --index-url https://download.pytorch.org/whl/cu121
 ```
+
+Reinstall a matching Detectron2 build after changing PyTorch.
+
+---
+
+### Detectron2 fails because `torch.jit.script` is missing
+
+PyTorch 2.16 removed the TorchScript API required by Detectron2's fvcore
+dependency. Install a compatible PyTorch/torchvision pair from the
+[installation guide](INSTALL.md), then reinstall Detectron2 for that pair.
 
 ---
 
@@ -148,7 +161,7 @@ conda activate adifind
 
 3. **Install CuPy** for optional GPU-backed distance transforms and array ops:
    ```bash
-   pip install cupy-cuda12x  # CUDA wheel example
+   pip install "cupy-cuda12x>=12,<14"  # CUDA wheel example
    ```
 
 4. **Copy slides to fast storage** (NVMe SSD vs. NAS)
@@ -170,7 +183,7 @@ See [Performance Tuning](performance-tuning.md) for comprehensive optimization.
 
 1. **Check internet connection** on the machine running AdiFind
 
-2. **Private model repo:** the current Hugging Face model repo is private. Use `HF_TOKEN`, `huggingface-cli login`, or local canonical model directories for no-token runs.
+2. **Repository access:** For `401` or `403` errors, verify `ADIFIND_HF_REPO`, internet access, and any firewall or proxy settings.
 
 3. **Manual download:** Download models directly from HuggingFace and set environment variables:
    ```bash

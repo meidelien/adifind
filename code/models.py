@@ -9,6 +9,8 @@ for adipocyte and tumor detection in AdiFind WSI analysis.
 """
 
 import logging
+import threading
+from contextlib import nullcontext
 import torch
 from torchvision.ops import nms
 
@@ -36,8 +38,15 @@ class CustomBatchPredictor(DefaultPredictor):
     def __init__(self, cfg):
         super().__init__(cfg)
         self.device = torch.device(cfg.MODEL.DEVICE)
+        if self.device.type == 'cuda' and self.device.index is None:
+            self.device = torch.device('cuda', torch.cuda.current_device())
         self.model.to(self.device)
         self.cfg = cfg  # Store config for cloning
+        # Window I/O workers share this predictor. Limit live forward passes to
+        # one batch: dozens of concurrent calls can saturate CUDA/cuDNN without
+        # completing a window, especially on Windows. Reading and preprocessing
+        # remain outside this lock and can run ahead of model inference.
+        self._inference_lock = threading.Lock()
 
     def clone(self):
         """
@@ -54,7 +63,9 @@ class CustomBatchPredictor(DefaultPredictor):
             predictions (list[dict]):
                 the output of the model for each image.
         """
-        with torch.no_grad():
+        device_context = (torch.cuda.device(self.device)
+                          if self.device.type == 'cuda' else nullcontext())
+        with self._inference_lock, device_context, torch.no_grad():
             inputs = []
             for original_image in original_images:
                 if self.input_format == "RGB":
@@ -65,6 +76,10 @@ class CustomBatchPredictor(DefaultPredictor):
                 inputs.append({"image": image, "height": height, "width": width})
 
             predictions = self.model(inputs)
+            if self.device.type == 'cuda':
+                # Finish this batch before another worker enters the shared
+                # predictor; surface asynchronous CUDA errors in this call.
+                torch.cuda.current_stream(self.device).synchronize()
             return predictions
 
 

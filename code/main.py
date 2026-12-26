@@ -40,6 +40,7 @@ from config import (
 from argument_parser import parse_arguments, validate_inputs, get_image_files
 from logging_utils import setup_logging, enable_console_logging
 from configuration_manager import update_config_from_args
+from model_registry import TUMOR_PIPELINE_VERSIONS
 
 # Note: heavy runtime imports are loaded lazily so --help and --version can work
 # without importing Torch, Detectron2, or OpenSlide-backed modules.
@@ -101,6 +102,7 @@ GPU_STAGE_LABELS = {
     "runtime_startup": "runtime startup",
     "runtime_image_load": "image load",
     "runtime_model_setup": "model setup",
+    "runtime_tumor_annotation": "draw tumor boundaries",
     "runtime_window_generation": "window generation",
     "runtime_window_execution": "window execution",
 }
@@ -125,29 +127,48 @@ def _should_export_qupath_geojson():
     )
 
 
-def _maybe_export_qupath_geojson(mask_areas, full_mask, output_dir, image_name, final_properties):
+def _maybe_export_qupath_geojson(mask_areas, full_mask, output_dir, image_name, final_properties,
+                                **export_kwargs):
     """Run the QuPath GeoJSON export when enabled and report whether it executed."""
     if not _should_export_qupath_geojson():
         logging.info("\U0001F4C1 QuPath GeoJSON export skipped (disabled in config or via CLI override)")
         return False
 
     logging.info("\U0001F4C1 Saving QuPath GeoJSON export...")
-    export_qupath_annotations(mask_areas, full_mask, output_dir, image_name, final_properties)
+    export_qupath_annotations(mask_areas, full_mask, output_dir, image_name, final_properties,
+                              **export_kwargs)
     return True
 
 
 def _apply_saved_batch_args(args, saved_args):
     """Apply saved batch args while preserving explicit resume-run opt-ins."""
     keep_current_extended_properties = bool(getattr(args, 'extended_properties', False))
+    keep_current_tumor_export = bool(getattr(args, 'include_tumor_in_qupath', False))
+    keep_current_resume_failed = bool(getattr(args, 'resume_failed', False))
 
     for key, value in saved_args.items():
         if not hasattr(args, key):
             continue
         if key == 'resume_batch':
             continue
+        if key == 'resume_failed' and keep_current_resume_failed:
+            continue
         if key == 'extended_properties' and keep_current_extended_properties:
             continue
+        if key == 'include_tumor_in_qupath' and keep_current_tumor_export:
+            continue
         setattr(args, key, value)
+
+    if hasattr(args, 'tumor_pipeline'):
+        saved_pipeline = saved_args.get('tumor_pipeline', 'legacy')
+        saved_version = saved_args.get('tumor_algorithm_version')
+        if saved_pipeline == 'legacy' and not saved_version:
+            args.tumor_pipeline = 'legacy_single'
+            logging.info('Resuming an unversioned legacy batch with the original single-pass method')
+        expected_version = TUMOR_PIPELINE_VERSIONS.get(args.tumor_pipeline)
+        if expected_version is None or (saved_version and saved_version != expected_version):
+            raise ValueError(f'Cannot resume unsupported tumor algorithm: {saved_pipeline}/{saved_version}')
+        args.tumor_algorithm_version = expected_version
 
 
 def _safe_phase_pct(phase_time, total_time):
@@ -172,6 +193,19 @@ def _friendly_processing_error(exc):
     return message
 
 
+def _create_unique_run_directory(base_path):
+    """Create a run directory without ever writing outside the supplied root."""
+    candidate = Path(base_path)
+    suffix = 2
+    while True:
+        try:
+            candidate.mkdir(parents=True, exist_ok=False)
+            return str(candidate)
+        except FileExistsError:
+            candidate = Path(f"{base_path}_{suffix}")
+            suffix += 1
+
+
 def _compute_optional_tumor_distances(
     mask_areas,
     full_mask,
@@ -183,10 +217,18 @@ def _compute_optional_tumor_distances(
     stats_func,
     analysis_downsample=160,
     return_closest_tumor_ids=False,
+    properties=None,
+    return_signed_edge_distances=False,
+    authoritative_mask=False,
+    mpp_xy=None,
 ):
-    """Compute optional tumour distances without failing completed adipocyte results."""
+    """Compute optional tumour distances without failing completed adipocyte results.
+
+    With signed distances requested, return unsigned distances, IDs, signed
+    distances and the warning message. Older call shapes retain their results.
+    """
     try:
-        distance_result = distance_func(
+        distance_kwargs = dict(
             mask_areas=mask_areas,
             full_mask=full_mask,
             tumor_mask_analysis=tumor_mask_analysis,
@@ -194,8 +236,20 @@ def _compute_optional_tumor_distances(
             full_shape=full_shape,
             analysis_downsample=analysis_downsample,
         )
+        if properties is not None:
+            distance_kwargs['properties'] = properties
+        if return_signed_edge_distances:
+            distance_kwargs['return_signed_edge_distances'] = True
+        if authoritative_mask:
+            distance_kwargs['authoritative_mask'] = True
+            distance_kwargs['mpp_xy'] = mpp_xy
+        distance_result = distance_func(**distance_kwargs)
+        signed_edge_distances = {}
         if isinstance(distance_result, tuple):
-            adipocyte_distances, adipocyte_closest_tumor_ids = distance_result
+            if len(distance_result) == 3:
+                adipocyte_distances, adipocyte_closest_tumor_ids, signed_edge_distances = distance_result
+            else:
+                adipocyte_distances, adipocyte_closest_tumor_ids = distance_result
         else:
             adipocyte_distances = distance_result
             adipocyte_closest_tumor_ids = {}
@@ -203,12 +257,16 @@ def _compute_optional_tumor_distances(
         if stats_func is not None:
             stats_func(adipocyte_distances)
 
+        if return_signed_edge_distances:
+            return adipocyte_distances, adipocyte_closest_tumor_ids, signed_edge_distances, ""
         if return_closest_tumor_ids:
             return adipocyte_distances, adipocyte_closest_tumor_ids, ""
         return adipocyte_distances, ""
     except Exception:
         logging.exception("Tumour-distance calculation failed for %s", image_name)
         logging.warning(TUMOR_DISTANCE_WARNING_MESSAGE)
+        if return_signed_edge_distances:
+            return {}, {}, {}, TUMOR_DISTANCE_WARNING_MESSAGE
         if return_closest_tumor_ids:
             return {}, {}, TUMOR_DISTANCE_WARNING_MESSAGE
         return {}, TUMOR_DISTANCE_WARNING_MESSAGE
@@ -337,7 +395,6 @@ def _load_runtime_dependencies():
         save_plain_image as _save_plain_image,
         save_sobel_inverted_image as _save_sobel_inverted_image,
     )
-
 
     calculate_area_statistics = _calculate_area_statistics
     calculate_distance_statistics = _calculate_distance_statistics
@@ -486,6 +543,8 @@ def display_startup_banner():
         _format_setting_line("CuPy ops", config.USE_CUPY),
         _format_setting_line("GPU preprocessing", config.USE_GPU_PREPROCESSING),
         _format_setting_line("QuPath output", _should_export_qupath_geojson()),
+        _format_setting_line("QuPath tumor", _should_export_qupath_geojson()
+                             and getattr(config, 'INCLUDE_TUMOR_IN_QUPATH', False)),
         ""
     ]
 
@@ -731,7 +790,7 @@ def _setup_probe_logging(verbose: bool):
 
 
 def _run_gpu_probe(args):
-    """Run staged GPU self-tests before the real desktop analysis starts."""
+    """Check GPU inference and optional acceleration before slide analysis."""
     current_stage = "startup"
 
     def _probe_fail(message: str, *, stage: Optional[str] = None, with_traceback: bool = False):
@@ -767,6 +826,7 @@ def _run_gpu_probe(args):
             elif stage == "gpu_inference":
                 _load_runtime_dependencies()
                 predictor = configure_adipocyte_model()
+                predictor([np.zeros((128, 128, 3), dtype=np.uint8)])
                 del predictor
                 flush_gpu_memory()
                 gc.collect()
@@ -789,16 +849,24 @@ def _run_gpu_probe(args):
 
             elif stage == "gpu_preprocessing":
                 try:
-                    from optimizations.gpu_acceleration import gpu_image_inversion, gpu_sobel_preprocessing
+                    from optimizations.gpu_acceleration import (
+                        cpu_window_preprocessing, gpu_image_inversion,
+                        gpu_sobel_preprocessing, gpu_window_preprocessing,
+                    )
                 except Exception as exc:
                     return _probe_fail(f"GPU preprocessing helpers could not be loaded: {exc}")
 
-                sample = np.arange(64 * 64 * 3, dtype=np.uint8).reshape((64, 64, 3))
-                inverted = gpu_image_inversion(sample)
-                processed = gpu_sobel_preprocessing(sample, apply_bilateral=False)
-                if inverted.shape != sample.shape or processed.shape != sample.shape:
-                    return _probe_fail("GPU preprocessing returned unexpected output dimensions")
-                del inverted, processed
+                sample = np.random.default_rng(0).integers(0, 256, (64, 65, 3), dtype=np.uint8)
+                options = dict(device_id=args.gpu_id, require_gpu=True)
+                inverted = gpu_image_inversion(sample, **options)
+                processed = gpu_sobel_preprocessing(sample, **options)
+                combined = gpu_window_preprocessing(sample, **options)
+                if (not np.array_equal(inverted, 255 - sample)
+                        or not np.array_equal(processed, cpu_window_preprocessing(
+                            sample, apply_inversion=False))
+                        or not np.array_equal(combined, cpu_window_preprocessing(sample))):
+                    return _probe_fail("GPU preprocessing does not exactly match CPU output")
+                del inverted, processed, combined
 
             elif stage == "gpu_label_mapping":
                 try:
@@ -919,6 +987,7 @@ def _get_configuration_parameters(args):
         'IOU_THRESHOLD': config.IOU_THRESHOLD,
         'MERGE_IOU_THRESHOLD': config.MERGE_IOU_THRESHOLD,
         'CONFIDENCE_THRESHOLD': config.CONFIDENCE_THRESHOLD,
+        'TILE_EDGE_POLICY': config.TILE_EDGE_POLICY,
         'SCALING_FACTOR': config.SCALING_FACTOR,
         'DEFAULT_MPP': config.DEFAULT_MPP,
 
@@ -941,6 +1010,10 @@ def _get_configuration_parameters(args):
 
         # Feature Toggles
         'ENABLE_TUMOR_SEGMENTATION': config.ENABLE_TUMOR_SEGMENTATION,
+        'TUMOR_PIPELINE': getattr(config, 'TUMOR_PIPELINE', 'legacy'),
+        'TUMOR_ALGORITHM_VERSION': config.TUMOR_ALGORITHM_VERSION,
+        'TUMOR_MASK_POLICY': getattr(config, 'TUMOR_MASK_POLICY', 'consensus'),
+        'TUMOR_ANNOTATIONS': getattr(config, 'TUMOR_ANNOTATIONS', None),
         'ENABLE_TISSUE_GUIDANCE': config.ENABLE_TISSUE_GUIDANCE,
         'USE_GPU_INFERENCE': config.USE_GPU_INFERENCE,
         'USE_CUPY': config.USE_CUPY,
@@ -953,6 +1026,7 @@ def _get_configuration_parameters(args):
         'SAVE_ANNOTATED_IMAGE': config.SAVE_ANNOTATED_IMAGE,
         'SAVE_DISTANCE_COLORED_IMAGE': config.SAVE_DISTANCE_COLORED_IMAGE,
         'SAVE_QUPATH_GEOJSON': config.SAVE_QUPATH_GEOJSON,
+        'INCLUDE_TUMOR_IN_QUPATH': getattr(config, 'INCLUDE_TUMOR_IN_QUPATH', False),
         'SAVE_QUPATH_SCRIPT': config.SAVE_QUPATH_SCRIPT,
 
         # Command Line Arguments
@@ -1012,6 +1086,9 @@ def _create_processing_log_summary(file_path, batch_results, args):
         f.write(f"Stride: {args.stride}\n")
         f.write(f"GPU ID: {args.gpu_id}\n")
         f.write(f"Tumor Segmentation: {'Enabled' if config.ENABLE_TUMOR_SEGMENTATION else 'Disabled'}\n")
+        tumor_export_enabled = (_should_export_qupath_geojson()
+                                and getattr(config, 'INCLUDE_TUMOR_IN_QUPATH', False))
+        f.write(f"Tumor Annotations in QuPath: {'Enabled' if tumor_export_enabled else 'Disabled'}\n")
         f.write(f"Tissue Guidance: {'Enabled' if config.ENABLE_TISSUE_GUIDANCE else 'Disabled'}\n")
         f.write(f"Debug Mode: {'Enabled' if config.DEBUG_MODE else 'Disabled'}\n\n")
         if config.DEBUG_MODE:
@@ -1118,6 +1195,16 @@ def process_single_image(image_path, args, output_dir):
             logging.warning(f"\u26A0\uFE0F  Invalid MPP value ({mpp}), using default: {config.DEFAULT_MPP}")
             mpp = config.DEFAULT_MPP
 
+        tumor_slide_mpp = (mpp, mpp)
+        if getattr(image_handler, 'is_slide', False):
+            try:
+                props = image_handler.slide.properties
+                pair = (float(props['openslide.mpp-x']), float(props['openslide.mpp-y']))
+                if all(np.isfinite(value) and value > 0 for value in pair):
+                    tumor_slide_mpp = pair
+            except (KeyError, TypeError, ValueError):
+                pass
+
         final_window_size, final_stride = calculate_optimal_window_params(
             mpp, args.window_size, args.stride
         )
@@ -1145,6 +1232,22 @@ def process_single_image(image_path, args, output_dir):
         # STEP 2: CONFIGURE MODELS
         # ================================================================
 
+        manual_decision = None
+        manual_thumbnail = None
+        annotation_path = getattr(config, 'TUMOR_ANNOTATIONS', None)
+        is_manual = getattr(config, 'TUMOR_PIPELINE', 'legacy') == 'manual'
+        if config.ENABLE_TUMOR_SEGMENTATION and annotation_path:
+            from manual_tumor import is_native_annotation
+            is_manual = is_native_annotation(annotation_path)
+        if config.ENABLE_TUMOR_SEGMENTATION and is_manual:
+            _emit_runtime_stage('runtime_tumor_annotation')
+            from manual_tumor import prepare_manual_annotation
+            manual_decision, manual_thumbnail = prepare_manual_annotation(
+                image_handler, image_path, output_dir,
+                max_dim=getattr(args, 'tumor_manual_max_dim', 4096),
+                batch_position=getattr(args, '_manual_batch_position', None),
+                annotation_path=annotation_path)
+
         _emit_runtime_stage("runtime_model_setup")
         logging.debug("\U0001F916 Configuring detection model...")
         predictor = configure_adipocyte_model()
@@ -1155,6 +1258,12 @@ def process_single_image(image_path, args, output_dir):
         tumor_predictor = None
         configure_tumour_model = None
         optimized_segment_tumour_on_thumbnail = None
+        optimized_segment_tumour_legacy_tta = None
+        optimized_segment_tumour_interim_ensemble = None
+        load_reviewed_tumor_annotations = None
+        save_interim_tumor_artifacts = None
+        save_legacy_tumor_artifacts = None
+        save_tumor_qc = None
         save_tumor_csv = None
         save_tumor_thumbnail_overlay = None
         optimized_compute_adipocyte_distance_metrics = None
@@ -1166,16 +1275,26 @@ def process_single_image(image_path, args, output_dir):
             from tumor_detection import (
                 configure_tumour_model,
                 optimized_segment_tumour_on_thumbnail,
+                optimized_segment_tumour_legacy_tta,
+                optimized_segment_tumour_interim_ensemble,
+                load_reviewed_tumor_annotations,
+                save_interim_tumor_artifacts,
+                save_legacy_tumor_artifacts,
+                save_tumor_qc,
                 optimized_compute_adipocyte_distance_metrics,
                 optimized_compute_adipocyte_distances,
                 save_tumor_csv,
                 save_tumor_thumbnail_overlay,
                 save_distance_colored_image
             )
-            tumor_predictor = configure_tumour_model(paths.TUMOR_MODEL_DIR)
-
-            monitor.log_gpu_status("Tumor model loaded")
-            logging.info("\u2705 Tumor detection enabled")
+            if is_manual:
+                logging.info('Manual tumor decision: %s; tumor weights are not configured', manual_decision['outcome'])
+            elif getattr(config, 'TUMOR_ANNOTATIONS', None):
+                logging.info("\u2705 External tumour annotations enabled; model inference will be bypassed")
+            else:
+                tumor_predictor = configure_tumour_model(paths.TUMOR_MODEL_DIR)
+                monitor.log_gpu_status("Tumor model loaded")
+                logging.info("\u2705 Tumor detection enabled")
         else:
             logging.debug("\u2139\uFE0F  Tumor detection disabled")
 
@@ -1189,8 +1308,27 @@ def process_single_image(image_path, args, output_dir):
         tumor_areas = []
         tumor_centroids = []
         thumbnail_size_actual = None
+        tumor_mask_source = None
+        tumor_mask_qc_status = None
+        if manual_decision is not None:
+            tumor_mask_source = manual_decision['source']
+            tumor_mask_qc_status = manual_decision['qc_status']
+            save_tumor_qc(output_dir, image_name, {
+                'pipeline': 'manual', 'algorithm_version': 'manual_polygon_v1',
+                'source': tumor_mask_source, 'qc_status': tumor_mask_qc_status,
+                'outcome': manual_decision['outcome'], 'review_required': False,
+                'slide': manual_decision['identity'],
+                'grid_shape': list(manual_decision['grid_shape']),
+                'num_tumors': int(manual_decision['labels'].max()) if 'labels' in manual_decision else 0,
+                'mask_provenance': ('accepted_level0_polygons_rasterized_on_recorded_drawing_grid'
+                                    if manual_decision['outcome'] == 'accepted' else None),
+                'distance_spacing_um_xy': [
+                    tumor_slide_mpp[0]*image_handler.width/manual_decision['grid_shape'][1],
+                    tumor_slide_mpp[1]*image_handler.height/manual_decision['grid_shape'][0]],
+            })
 
-        if config.ENABLE_TUMOR_SEGMENTATION and tumor_predictor:
+        if (config.ENABLE_TUMOR_SEGMENTATION
+                and not (manual_decision and manual_decision['outcome'] == 'skipped')):
             logging.info("\U0001F52C Performing tumor segmentation...")
 
             # Create thumbnail for tumor detection
@@ -1209,12 +1347,88 @@ def process_single_image(image_path, args, output_dir):
             thumbnail_np = np.array(thumbnail)
             thumbnail_size_actual = thumbnail.size
 
-            # Perform tumor segmentation
-            results = optimized_segment_tumour_on_thumbnail(
-                thumbnail_np,
-                tumor_predictor,
-                (image_handler.height, image_handler.width)
-            )
+            full_shape = (image_handler.height, image_handler.width)
+            annotation_path = getattr(config, 'TUMOR_ANNOTATIONS', None)
+            tumor_pipeline = getattr(config, 'TUMOR_PIPELINE', 'legacy')
+
+            if manual_decision is not None:
+                from manual_tumor import analysis_result
+                results = analysis_result(manual_decision)
+                thumbnail_np = manual_thumbnail
+                thumbnail_size_actual = (thumbnail_np.shape[1], thumbnail_np.shape[0])
+            elif annotation_path:
+                results = load_reviewed_tumor_annotations(
+                    annotation_path,
+                    thumbnail_np.shape[:2],
+                    full_shape,
+                )
+                tumor_mask_source = 'expert_geojson'
+                tumor_mask_qc_status = 'reviewed_external'
+                save_tumor_qc(
+                    output_dir,
+                    image_name,
+                    {
+                        'pipeline': 'external_annotations',
+                        'source': tumor_mask_source,
+                        'qc_status': tumor_mask_qc_status,
+                        'review_required': False,
+                        'annotation_path': str(Path(annotation_path).resolve()),
+                        'num_tumors': int(results[3]),
+                    },
+                )
+            elif tumor_pipeline in {'legacy', 'interim_ensemble'}:
+                segment = (optimized_segment_tumour_legacy_tta if tumor_pipeline == 'legacy'
+                           else optimized_segment_tumour_interim_ensemble)
+                save_artifacts = (save_legacy_tumor_artifacts if tumor_pipeline == 'legacy'
+                                  else save_interim_tumor_artifacts)
+                ensemble = segment(
+                    thumbnail_np,
+                    tumor_predictor,
+                    full_shape,
+                    mask_policy=getattr(config, 'TUMOR_MASK_POLICY', 'consensus'),
+                )
+                results = (
+                    ensemble['tumor_mask_thumbnail'],
+                    ensemble['tumor_mask_analysis'],
+                    ensemble['tumor_mask_fullres'],
+                    ensemble['num_tumors'],
+                    ensemble['tumor_areas'],
+                    ensemble['tumor_centroids'],
+                )
+                qc = save_artifacts(
+                    output_dir,
+                    image_name,
+                    thumbnail_np,
+                    ensemble,
+                    full_shape,
+                    mask_policy=getattr(config, 'TUMOR_MASK_POLICY', 'consensus'),
+                )
+                tumor_mask_source = qc['source']
+                tumor_mask_qc_status = qc['qc_status']
+                if tumor_pipeline == 'interim_ensemble':
+                    logging.warning(
+                        "Interim automatic tumour mask is unvalidated and requires visual review."
+                    )
+            else:
+                results = optimized_segment_tumour_on_thumbnail(
+                    thumbnail_np,
+                    tumor_predictor,
+                    full_shape,
+                )
+                tumor_mask_source = 'legacy'
+                tumor_mask_qc_status = 'not_assessed'
+                save_tumor_qc(
+                    output_dir,
+                    image_name,
+                    {
+                        'pipeline': 'legacy_single',
+                        'algorithm_version': TUMOR_PIPELINE_VERSIONS['legacy_single'],
+                        'source': tumor_mask_source,
+                        'qc_status': tumor_mask_qc_status,
+                        'review_required': False,
+                        'num_tumors': int(results[3]),
+                    },
+                )
 
             tumor_mask_thumbnail, tumor_mask_analysis, tumor_mask_fullres, num_tumors, tumor_areas, tumor_centroids = results
 
@@ -1228,14 +1442,26 @@ def process_single_image(image_path, args, output_dir):
 
             # Save tumor results
             if num_tumors > 0:
-                save_tumor_csv(output_dir, image_name, num_tumors, tumor_areas, tumor_centroids, mpp)
+                csv_areas, csv_centroids = tumor_areas, tumor_centroids
+                if manual_decision is not None:
+                    sx = full_shape[1]/tumor_mask_thumbnail.shape[1]
+                    sy = full_shape[0]/tumor_mask_thumbnail.shape[0]
+                    csv_areas = [area*sx*sy for area in tumor_areas]
+                    csv_centroids = [(x*sx, y*sy) for x, y in tumor_centroids]
+                save_tumor_csv(
+                    output_dir, image_name, num_tumors, csv_areas, csv_centroids, mpp,
+                    tumor_mask=tumor_mask_thumbnail, full_shape=full_shape,
+                    grid_size_microns=config.GRID_CELL_SIZE_MICRONS,
+                    area_mpp_xy=tumor_slide_mpp if manual_decision is not None else None,
+                    fallback_mask=tumor_mask_analysis if tumor_mask_source == 'expert_geojson' else None)
 
             # Free tumor model from GPU — only the adipocyte model should remain
-            del tumor_predictor
-            tumor_predictor = None
-            flush_gpu_memory()
-            gc.collect()
-            logging.info("\U0001F9F9 Tumor model freed from GPU")
+            if tumor_predictor is not None:
+                del tumor_predictor
+                tumor_predictor = None
+                flush_gpu_memory()
+                gc.collect()
+                logging.info("\U0001F9F9 Tumor model freed from GPU")
             log_resource_snapshot("after_tumor_segmentation", execution_diagnostics)
         else:
             _record_phase("tumor_segmentation", 0.0)
@@ -1435,6 +1661,7 @@ def process_single_image(image_path, args, output_dir):
 
         processing_time = time.time() - processing_start
         _record_phase("window_execution", execution_diagnostics.get('window_execution_seconds', processing_time))
+        _record_phase("tile_edge_recovery", execution_diagnostics.get('tile_edge_recovery', {}).get('seconds', 0.0))
         _record_phase("finalization", execution_diagnostics.get('finalization_seconds', 0.0))
         logging.info(f"\u23F1\uFE0F Processing completed in {processing_time:.1f} seconds")
 
@@ -1470,11 +1697,13 @@ def process_single_image(image_path, args, output_dir):
 
         adipocyte_distances = {}
         adipocyte_closest_tumor_ids = {}
+        adipocyte_signed_edge_distances = {}
         if config.ENABLE_TUMOR_SEGMENTATION and tumor_mask_analysis is not None and total_adipocytes > 0:
             logging.info("\U0001F4CF Computing adipocyte distances to tumor...")
 
             # Import is guaranteed to be available here since we checked ENABLE_TUMOR_SEGMENTATION
-            adipocyte_distances, adipocyte_closest_tumor_ids, distance_warning = _compute_optional_tumor_distances(
+            (adipocyte_distances, adipocyte_closest_tumor_ids,
+             adipocyte_signed_edge_distances, distance_warning) = _compute_optional_tumor_distances(
                 mask_areas=mask_areas,
                 full_mask=full_mask,
                 tumor_mask_analysis=tumor_mask_analysis,
@@ -1485,12 +1714,25 @@ def process_single_image(image_path, args, output_dir):
                 stats_func=calculate_distance_statistics,
                 analysis_downsample=160,
                 return_closest_tumor_ids=True,
+                properties=final_properties,
+                return_signed_edge_distances=True,
+                authoritative_mask=manual_decision is not None,
+                mpp_xy=tumor_slide_mpp if manual_decision is not None else None,
             )
             if distance_warning:
                 processing_warnings.append(distance_warning)
 
         export_time = 0.0
         annotated_image_time = 0.0
+        include_qupath_tumor = bool(getattr(config, 'INCLUDE_TUMOR_IN_QUPATH', False))
+        qupath_tumor_features = None
+        if include_qupath_tumor and _should_export_qupath_geojson():
+            from visualization import iter_qupath_tumor_features
+            qupath_tumor_features = iter_qupath_tumor_features(
+                tumor_mask_analysis, (image_handler.height, image_handler.width),
+                tumor_mask_source=tumor_mask_source,
+                tumor_mask_qc_status=tumor_mask_qc_status,
+            )
         if total_adipocytes > 0:
             # Calculate statistics using the actual MPP
             areas_um2, avg_area, total_area = calculate_area_statistics(mask_areas, mpp)
@@ -1499,14 +1741,23 @@ def process_single_image(image_path, args, output_dir):
             export_start = time.time()
 
             # CSV export - pass actual slide MPP for correct area conversion
-            export_results_csv(
+            measurement_rows = export_results_csv(
                 mask_areas, full_mask, output_dir, image_name, adipocyte_distances,
                 precomputed_properties=final_properties, mpp=mpp,
-                adipocyte_closest_tumor_ids=adipocyte_closest_tumor_ids
+                adipocyte_closest_tumor_ids=adipocyte_closest_tumor_ids,
+                tumor_mask_source=tumor_mask_source,
+                tumor_mask_qc_status=tumor_mask_qc_status,
+                signed_tumor_edge_distances=(adipocyte_signed_edge_distances
+                                             if tumor_mask_analysis is not None else None),
             )
 
             # QuPath GeoJSON export — only save if enabled in config or via CLI override
-            _maybe_export_qupath_geojson(mask_areas, full_mask, output_dir, image_name, final_properties)
+            _maybe_export_qupath_geojson(
+                mask_areas, full_mask, output_dir, image_name, final_properties,
+                measurement_rows=measurement_rows, tumor_features=qupath_tumor_features,
+                include_tumor=include_qupath_tumor,
+            )
+            del measurement_rows
             export_time = time.time() - export_start
             _record_phase("export", export_time)
 
@@ -1522,7 +1773,7 @@ def process_single_image(image_path, args, output_dir):
             logging.info("\U0001F4CA Extracting adipocyte properties for visualization...")
 
             # Use pre-computed properties from incremental collection (avoids expensive regionprops scan)
-            if final_properties is not None and len(final_properties) > 0:
+            if final_properties is not None:
                 logging.info("\U0001F9E0 Using pre-computed properties (skipping regionprops scan)")
                 adipocyte_props = final_properties
             else:
@@ -1644,7 +1895,14 @@ def process_single_image(image_path, args, output_dir):
                 image_height=image_handler.height,
             )
         else:
-            _record_phase("export", 0.0)
+            if include_qupath_tumor and _should_export_qupath_geojson():
+                export_start = time.time()
+                _maybe_export_qupath_geojson(
+                    mask_areas, full_mask, output_dir, image_name, final_properties,
+                    tumor_features=qupath_tumor_features, include_tumor=True,
+                )
+                export_time = time.time() - export_start
+            _record_phase("export", export_time)
             _record_phase("annotated_image", 0.0)
             _record_phase("visualization_total", 0.0)
 
@@ -1716,6 +1974,8 @@ def process_single_image(image_path, args, output_dir):
             'total_time': total_time,
             'total_windows': total_windows,
             'num_tumors': num_tumors,
+            'tumor_mask_source': tumor_mask_source,
+            'tumor_mask_qc_status': tumor_mask_qc_status,
             'median_size_microns': 0,  # Will be calculated from CSV if needed
             'average_size_microns': 0,  # Will be calculated from CSV if needed
             'warning_message': " ".join(processing_warnings)
@@ -1883,13 +2143,13 @@ def main():
             if args.output_dir is None:
                 timestamp = time.strftime("%Y%m%d_%H%M%S")
                 base_output_dir = f"adifind_batch_results_{timestamp}"
+                os.makedirs(base_output_dir, exist_ok=True)
             else:
-                # Add date suffix to user-specified output directory
+                # Treat the supplied path as a bindable root (Docker/Apptainer safe).
                 date_suffix = time.strftime("%Y%m%d_%H%M%S")
-                base_output_dir = f"{args.output_dir}_{date_suffix}"
-
-            # Create base output directory
-            os.makedirs(base_output_dir, exist_ok=True)
+                base_output_dir = _create_unique_run_directory(
+                    os.path.join(args.output_dir, f"run_{date_suffix}")
+                )
 
             # Initialize batch processor
             batch_processor = BatchProcessor(base_output_dir, image_files, args)
@@ -1904,18 +2164,20 @@ def main():
                 image_name = Path(args.image_path).stem
                 timestamp = time.strftime("%Y%m%d_%H%M%S")
                 args.output_dir = f"adifind_results_{image_name}_{timestamp}"
-            else:
-                # Add date suffix to user-specified output directory
-                date_suffix = time.strftime("%Y%m%d_%H%M%S")
-                args.output_dir = f"{args.output_dir}_{date_suffix}"
+                os.makedirs(args.output_dir, exist_ok=True)
 
-            # Create dedicated folder for the image within the output directory
-            image_name = Path(args.image_path).stem
-            date_suffix = time.strftime("%Y%m%d_%H%M%S")
-            single_image_dir = os.path.join(args.output_dir, f"{image_name}_{date_suffix}")
+                date_suffix = time.strftime("%Y%m%d_%H%M%S")
+                single_image_dir = os.path.join(args.output_dir, f"{image_name}_{date_suffix}")
+            else:
+                # Keep every generated path beneath the user-supplied bind root.
+                date_suffix = time.strftime("%Y%m%d_%H%M%S")
+                args.output_dir = _create_unique_run_directory(
+                    os.path.join(args.output_dir, f"run_{date_suffix}")
+                )
+                image_name = Path(args.image_path).stem
+                single_image_dir = os.path.join(args.output_dir, image_name)
 
             # Create output directory structure
-            os.makedirs(args.output_dir, exist_ok=True)
             os.makedirs(single_image_dir, exist_ok=True)
 
             # Update args to point to the image-specific directory
@@ -2054,6 +2316,11 @@ def main():
                     single_output_dir = args.output_dir
 
                 # Process single image
+                args._manual_batch_position = (i, len(images_to_process))
+                if batch_processor and image_result is not None:
+                    args._manual_batch_position = (
+                        batch_processor.batch_state.image_results.index(image_result)+1,
+                        batch_processor.batch_state.total_images)
                 result = process_single_image(image_path, args, single_output_dir)
 
                 # Update batch processor or store result

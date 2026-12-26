@@ -64,7 +64,7 @@ RUN python -m pip install --no-cache-dir \
 RUN python -m pip install --no-cache-dir --no-build-isolation \
     'git+https://github.com/facebookresearch/detectron2.git@a2f4a8771ab77e8411c26b27f24f9489a28a2453'
 
-COPY pyproject.toml README.md /app/
+COPY pyproject.toml README.md setup.py /app/
 COPY code/ /app/code/
 
 RUN python -m pip install --no-cache-dir -e .
@@ -79,13 +79,22 @@ RUN python -m pip install --no-cache-dir -e .
 #   /app/models/tissue/adifind_tissue_guidance.pth
 
 COPY docker/models/ /app/models/
+ENV ADIFIND_CACHE_DIR=/app/models
+ENV PYTHONPATH=/app/code
+RUN set -eu; \
+    for model in \
+        adipocyte/adifind_adipocyte.pth \
+        tumor/adifind_tumor.pth \
+        tissue/adifind_tissue_guidance.pth; do \
+        if [ -f "/app/models/$model" ]; then cp "/app/models/$model" /app/models/; fi; \
+    done; \
+    adifind-download-models
 
 # =============================================================================
 # ENVIRONMENT CONFIGURATION
 # =============================================================================
 
 ENV ADIFIND_USE_GPU=false
-ENV PYTHONPATH=/app/code
 
 # =============================================================================
 # ENTRYPOINT

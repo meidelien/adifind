@@ -100,7 +100,6 @@ def _ensure_qt_classes():
     global _QT_CLASSES_READY
     if _QT_CLASSES_READY:
         return
-    _QT_CLASSES_READY = True
 
     from PySide6 import QtCore, QtGui, QtWidgets
     from PySide6.QtCore import Qt, QPointF, QRectF
@@ -694,6 +693,7 @@ def _ensure_qt_classes():
     # Store in module-level dict
     _QT["ROIDialog"] = ROIDialog
     _QT["ROIGraphicsView"] = ROIGraphicsView
+    _QT_CLASSES_READY = True
 
 
 # ---------------------------------------------------------------------------
@@ -958,7 +958,10 @@ def filter_detections_by_roi(
     for old_id, new_id in old_to_new.items():
         if old_id < len(lut):
             lut[old_id] = new_id
-    full_mask = lut[full_mask]
+    if getattr(full_mask, 'is_compact', False):
+        full_mask.map_labels(lut)
+    else:
+        full_mask = lut[full_mask]
 
     # Rebuild output dicts with new IDs
     new_properties = {}

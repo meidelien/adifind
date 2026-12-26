@@ -162,7 +162,7 @@ Load Detectron2 models directly:
 ```python
 from models import configure_adipocyte_model, configure_tumor_model
 
-# Load adipocyte model (downloads from Hugging Face if access is available)
+# Load adipocyte model (downloads from Hugging Face if missing)
 predictor = configure_adipocyte_model()
 
 # Load tumor model
@@ -189,7 +189,6 @@ cache = get_cache_dir()
 print(f"Models cached at: {cache}")
 
 # Ensure a model is available locally.
-# If the Hugging Face repo is private, this requires HF_TOKEN or a prior login.
 model_path = ensure_model("adipocyte")
 ```
 
@@ -216,21 +215,16 @@ for r in results:
 
 ## Jupyter Notebook Integration
 
-A complete interactive quickstart notebook is provided at `notebooks/quickstart.ipynb`. It covers:
+The [Quickstart notebook](../notebooks/quickstart.ipynb) analyzes the included
+example slide or your own. It loads the checkpoints needed for the selected
+options and shows the annotated image, per-adipocyte measurements, and QuPath
+export. It also includes optional tumor and batch analysis.
 
-1. **Installation verification** — Check PyTorch, Detectron2, OpenSlide
-2. **Model download** — Ensure all three models are available
-3. **Single-image processing** — Full pipeline with configuration
-4. **Result visualization** — Annotated thumbnails, histograms, distance plots
-5. **CSV analysis** — Pandas-based exploration of per-adipocyte data
-6. **Batch processing** — Process multiple slides with comparative analysis
-
-To run the notebook:
+After installing AdiFind and Jupyter, launch it from the repository root.
 
 ```bash
 conda activate adifind
-pip install -e ".[notebook]"  # Ensure Jupyter extras are installed
-jupyter notebook notebooks/quickstart.ipynb
+python -m notebook notebooks/quickstart.ipynb
 ```
 
 ---

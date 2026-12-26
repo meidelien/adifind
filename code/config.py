@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """AdiFind configuration defaults and paths."""
 
-from model_registry import MODEL_FILENAMES
+from model_registry import MODEL_FILENAMES, TUMOR_PIPELINE_VERSIONS
 
 
 class Config:
@@ -37,10 +37,16 @@ class Config:
 
     # Feature toggles
     ENABLE_TUMOR_SEGMENTATION = True
+    TUMOR_PIPELINE = "legacy"
+    TUMOR_MANUAL_MAX_DIM = 4096
+    TUMOR_ALGORITHM_VERSION = TUMOR_PIPELINE_VERSIONS['legacy']
+    TUMOR_MASK_POLICY = "consensus"
+    TUMOR_ANNOTATIONS = None
     SHOW_TUMOR_BOUNDARIES = True
     USE_GPU_INFERENCE = True
     USE_CUPY = True
     USE_GPU_PREPROCESSING = True
+    GPU_ID = 0
     SHOW_DETAILED_INFO = True
 
     # Image processing
@@ -55,6 +61,7 @@ class Config:
     IOU_THRESHOLD = 0.3
     MERGE_IOU_THRESHOLD = 0.2
     CONFIDENCE_THRESHOLD = 0.95
+    TILE_EDGE_POLICY = "recover_internal"
     SCALING_FACTOR = 0.3
     DEFAULT_MPP = 0.50
     PIXEL_SIZE_UM = 0.50  # Same as DEFAULT_MPP
@@ -93,7 +100,7 @@ class Config:
 
     # Visualization
     SHOW_GRID = False
-    SHOW_GRID_LABELS = False
+    SHOW_GRID_LABELS = True
     SHOW_ADIPOCYTE_IDS = False
     MIN_TUMOR_AREA_PIXELS = 100           # Minimum detection size to count as real tumor (thumbnail res)
     MIN_TUMOR_PIXELS_FOR_DISTANCE = 50    # Minimum tumor pixels at analysis res for distance computation
@@ -149,6 +156,7 @@ class Config:
     # QuPath integration
     ENABLE_QUPATH_EXPORT = True
     SAVE_QUPATH_GEOJSON = True
+    INCLUDE_TUMOR_IN_QUPATH = False
     SAVE_QUPATH_SCRIPT = True
     QUPATH_ANNOTATION_CLASS = "Adipocyte"
     INCLUDE_MEASUREMENTS_IN_QUPATH = True
@@ -177,6 +185,7 @@ class Config:
     # Memory efficiency (gigapixel images)
     MEMORY_EFFICIENT_MODE = True
     MASK_CHUNK_SIZE = 2048  # Recommended: 2048-4096 depending on RAM
+    LABEL_MAPPING_WORKING_MB = 64  # Bound lookup/chunk scratch space, even on wide slides
     INCREMENTAL_PROPERTY_COLLECTION = True
     MAX_FULL_MASK_PIXELS = 500_000_000  # ~2GB for uint32
     INPLACE_LABEL_REMAPPING = True
@@ -186,6 +195,10 @@ class Config:
     # Low memory mode (<= 64GB RAM)
     LOW_MEMORY_MODE = False
     USE_MEMMAP_MASK = False  # Disk-backed mask storage (slower I/O)
+    LABEL_STORAGE = 'auto'  # Compact for large slides on systems with less RAM.
+    COMPACT_LABEL_THRESHOLD_PIXELS = 500_000_000
+    COMPACT_LABEL_RAM_THRESHOLD_GIB = 128
+    LABEL_CACHE_MB = 64  # Decoded compact tiles, separate from inference buffers.
     LOW_MEMORY_THRESHOLD_GB = 96
     LOW_MEMORY_MAX_ANNOTATED_PIXELS = 150_000_000  # 150MP vs 250MP default
 
@@ -224,7 +237,7 @@ paths = Paths()
 
 # Startup banner (copied from adifind_v165_opt.py)
 BANNER = r"""
-AdiFind v16 - Professional Adipocyte Detection and Analysis
+AdiFind v1.0.1 - Professional Adipocyte Detection and Analysis
 ================================================================
 
 A comprehensive tool for automated adipocyte detection and analysis in whole slide images.
@@ -237,7 +250,7 @@ Features include:
 - QuPath integration for annotation overlay
 
 Author: Martin Eide Lien
-Version: 16
+Version: 1.0.1
 """
 
 
@@ -298,6 +311,7 @@ _COMPAT_ALIASES = {
     # QuPath
     "ENABLE_QUPATH_EXPORT": config.ENABLE_QUPATH_EXPORT,
     "SAVE_QUPATH_GEOJSON": config.SAVE_QUPATH_GEOJSON,
+    "INCLUDE_TUMOR_IN_QUPATH": config.INCLUDE_TUMOR_IN_QUPATH,
     "SAVE_QUPATH_SCRIPT": config.SAVE_QUPATH_SCRIPT,
     "QUPATH_ANNOTATION_CLASS": config.QUPATH_ANNOTATION_CLASS,
     "INCLUDE_MEASUREMENTS_IN_QUPATH": config.INCLUDE_MEASUREMENTS_IN_QUPATH,

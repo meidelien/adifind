@@ -14,6 +14,8 @@ This page is the full documentation portal for AdiFind. Start here if you want t
 
 ## Start Here
 
+**Want to try AdiFind on one slide?** Use the [Quickstart notebook](../notebooks/quickstart.ipynb) to analyze the included example slide or your own and explore the results in Jupyter.
+
 | Step | Read this | Why it exists |
 |:-----|:----------|:--------------|
 | 1 | [Installation Guide](INSTALL.md) | Canonical setup for Conda, Docker, Apptainer, and manual installation |
@@ -30,7 +32,7 @@ This page is the full documentation portal for AdiFind. Start here if you want t
 | Inspect output files and CSV / GeoJSON schemas | [Output Reference](output-reference.md) |
 | Review outputs in QuPath | [QuPath Integration](qupath-integration.md) |
 | Understand the product workflow, tissue guidance, tumor analysis, GUI, and ROI features | [Features and Workflows](features.md) |
-| Work from Python or Jupyter | [Python API](python-api.md) and [notebooks/quickstart.ipynb](../notebooks/quickstart.ipynb) |
+| Use AdiFind from Python | [Python API](python-api.md) |
 | Configure defaults, model paths, cache locations, and environment variables | [Configuration](configuration.md) |
 | Deploy with Docker or on HPC | [Deployment](deployment.md) |
 

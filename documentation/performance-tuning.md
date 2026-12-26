@@ -38,16 +38,144 @@ AdiFind can use the GPU at several stages:
 
 ### CuPy
 
-CuPy is optional. It is useful for the tumor distance transform and related array operations, but GPU inference can still work without it when your PyTorch and Detectron2 stack has a supported GPU backend.
+CuPy is required for GPU inversion and Sobel preprocessing, and also accelerates distance transforms and related array operations. GPU inference can still work without it when your PyTorch and Detectron2 stack has a supported GPU backend.
 
-CUDA wheel examples:
+Install **one** wheel matching your CUDA stack. Do not install both distributions
+in the same environment ([CuPy installation guide](https://docs.cupy.dev/en/stable/install.html)).
+CuPy 14 requires NumPy 2, so use a release below 14 with this project's NumPy 1.x constraint.
 
 ```bash
-pip install cupy-cuda12x
-pip install cupy-cuda11x
+# CUDA 12 (the project's Conda and container default)
+python -m pip install "cupy-cuda12x>=12,<14"
+# For CUDA 11 instead: python -m pip install "cupy-cuda11x>=11,<14"
 ```
 
 Without CuPy, these operations fall back to CPU implementations.
+
+### Exact window preprocessing
+
+Inversion and Sobel run together on the GPU with one upload and one download per
+window. Output matches the original CPU model preprocessing byte for byte:
+independent RGB channels, OpenCV's reflected borders, float64 Sobel magnitude,
+and uint8 truncation/wraparound for values above 255. Optional bilateral filtering
+still uses CPU OpenCV to preserve exact results.
+
+Every preprocessing worker selects the device specified by `--gpu_id`. GPU work
+is serialized across these workers to bound temporary VRAM, while the CuPy pool
+reuses allocations between windows. If GPU preprocessing fails, that device uses
+the CPU reference for subsequent windows and logs the reason once. Restart after
+fixing the GPU environment. The desktop startup probe requires actual GPU
+execution and checks pixel equality; it cannot succeed by silently falling back.
+
+The window workers share a model predictor. Each predictor permits one inference
+batch at a time and waits for that batch's CUDA stream before accepting the next.
+Reading and GPU preprocessing still run ahead on the worker threads. This avoids
+30 workers entering the same model concurrently and stalling at 0 completed
+windows on the tested Windows/CUDA stack. The predictor also restores its selected
+CUDA device in each calling worker.
+
+For an existing environment with conflicting CuPy wheels, remove all CuPy
+distributions before installing the correct one. Keep `numpy<2`, as required by
+this project's legacy dependencies. For a CUDA 12 pip installation:
+
+```bash
+python -m pip uninstall cupy cupy-cuda11x cupy-cuda12x
+python -m pip install "numpy<2" "cupy-cuda12x>=12,<14"
+```
+
+Run parity tests and a transfer-inclusive benchmark from the repository root:
+
+```bash
+python -m pytest code/test_gpu_preprocessing.py code/test_predictor_concurrency.py
+python code/benchmark_gpu_preprocessing.py --size 2000 --repeats 10 --slide example_data/K106942.svs
+```
+
+CUDA tests skip when no CuPy/CUDA device is available; CPU and fallback tests still
+run. The benchmark requires a working GPU, checks exact equality on every call,
+and reports warm timings and memory-pool usage without enforcing timing thresholds.
+
+Validation on an RTX 4070 Ti (driver 596.36, CuPy 13.4.1, NumPy 1.26.4,
+OpenCV 4.12.0): all 343 preprocessing and smoke tests passed, including CUDA tests.
+Eight 2000 x 2000 crops from the two example SVS files matched the CPU output
+byte for byte on every warmup and timed call. Ten repeats per crop gave the
+following ranges of per-crop median times, including transfers and RGB packing:
+
+| Input | CPU | GPU | Speedup |
+|:------|:----|:----|:--------|
+| Contiguous random RGB | 128–136 ms | 6.3–6.4 ms | 20–21x |
+| RGB views sliced from WSI RGBA crops | 140–172 ms | 19–132 ms | 1.1–7.7x |
+
+CuPy's memory pool remained at 240,002,048 bytes (about 229 MiB) throughout each
+run. These are preprocessing measurements, excluding slide reads and inference;
+they are not full-slide speedups. Validation used temporary dependency overrides
+because the local `adifind` environment had incompatible NumPy/OpenCV versions
+and conflicting CuPy distributions. That environment was not modified.
+
+Full CLI validation after bounding predictor concurrency used the existing
+`detectron` environment (Python 3.8.17, PyTorch 2.0.1+cu118, CuPy 12.3.0) with
+30 window workers and GPU preprocessing enabled. The single K106942 run completed
+all 140 selected windows in 14.5 seconds and the entire slide in 28.0 seconds,
+detecting 3,072 adipocytes. The two-slide directory command then completed both
+slides in 59.0 seconds, detecting 4,362 adipocytes with zero failed slides.
+The logs contained no GPU-preprocessing fallback. These timings include the
+configured exports; annotated TIFF saving was disabled by the current defaults.
+All 222 preprocessing and predictor-concurrency tests passed in `detectron`,
+including the 30-worker CUDA regression. The full 346-test regression/smoke suite
+passed on the Python 3.9 test stack. On Python 3.8, 33 existing desktop/path smoke
+tests fail because they use Python 3.9 features (`list[str]` and
+`Path.is_relative_to`); those failures do not affect the validated CLI runs.
+
+### Large-slide label mapping and QuPath export
+
+On the 11.7-gigapixel TCGA-BH-A0EB slide, paired replays reduced finalization from
+147.9 to 24.7 seconds (5.98x) and QuPath export from 41.1 to 20.5 seconds (2.01x),
+with identical masks, properties, and parsed GeoJSON. See the
+[benchmark report](benchmarks/2026-10-05-label-finalization.md) for raw timings,
+memory measurements, and comparison limits.
+
+With incremental property collection enabled, large slides now compose union-find
+merging, area filtering, and consecutive label numbering before applying one
+in-place CPU lookup. Previously these operations scanned the full mask three
+times, and the first pass also sorted every chunk with `numpy.unique`. The final
+mask, area thresholds, property accumulation, and label order are preserved.
+
+The CPU lookup bounds its NumPy lookup and chunk scratch storage with
+`LABEL_MAPPING_WORKING_MB` (64 MiB by default). The full-resolution mask itself
+is still required and is not part of this scratch budget. Sparse, very large
+label IDs use a sorted-key lookup instead of allocating an array up to that ID.
+The byte limit applies even when a slide is very wide; `MASK_CHUNK_SIZE` alone
+previously allowed gigabytes of temporary storage per chunk. Small slides and
+runs without incremental properties retain their existing property calculation.
+
+The large-slide path reports `LABEL MAPPING PATH: CPU (fused finalization)`.
+Sobel/inversion and model inference can still run on the GPU. This path reduces
+host-memory traffic and avoids transferring the full label mask to CUDA.
+
+QuPath export prunes segment pairs with disjoint bounding boxes before checking
+polygon intersections. It retains the original contour extraction, smoothing,
+simplification, coordinates, properties, feature order, and rejection rules.
+Features stream into compact JSON through a temporary file, which replaces the
+destination after successful completion. Parsed GeoJSON is unchanged; whitespace
+and file size differ. Existing warnings about invalid or fragmented contours are
+preserved, so this optimization does not repair those geometries.
+
+Use `code/benchmark_label_finalization.py` to save one set of actual detections
+and replay both implementations against it. The checkpoint stores the original
+mask losslessly using run-length encoding. Use a new output directory for each
+command and a disk with room for the checkpoint and exports:
+
+```powershell
+python .\code\benchmark_label_finalization.py capture --slide 'D:\TCGA-BH-A0EB-01Z-00-DX1.70D7BBA0-214D-4D1A-933C-7CFCDA5416A3.svs' --output H:\temp\label_comparison --baseline-ref d4a802f
+python .\code\benchmark_label_finalization.py replay --checkpoint H:\temp\label_comparison --backend baseline --output H:\temp\label_baseline_1
+python .\code\benchmark_label_finalization.py replay --checkpoint H:\temp\label_comparison --backend current --output H:\temp\label_current_1
+```
+
+Replay excludes inference, checkpoint I/O, hashing, and equality checks from its
+finalization/export timers. It verifies SHA-256 hashes of the entire input and
+output masks, exact property dictionaries, and parsed GeoJSON against the saved
+baseline. RSS is sampled every 10 ms during each measured stage. Repeat the
+replays in reverse order to assess timing variability. Replays need RAM for the
+full mask; this is a finalization benchmark, not an end-to-end CLI wall timer.
 
 ### GPU Configuration
 

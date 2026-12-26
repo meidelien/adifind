@@ -13,6 +13,8 @@ from typing import List, Dict, Optional, Tuple
 import pandas as pd
 from dataclasses import dataclass, asdict
 from config import config
+from configuration_manager import resolve_label_storage_options
+from model_registry import TUMOR_PIPELINE_VERSIONS
 
 
 @dataclass
@@ -148,7 +150,11 @@ class BatchProcessor:
             summary_dir=self.summary_dir,
             total_images=len(image_results),
             config_snapshot=self._get_config_snapshot(),
-            args_snapshot=vars(args),
+            args_snapshot={
+                **vars(args),
+                'tumor_algorithm_version': TUMOR_PIPELINE_VERSIONS[
+                    getattr(args, 'tumor_pipeline', 'legacy')],
+            },
             image_results=image_results
         )
     
@@ -324,6 +330,8 @@ class BatchProcessor:
     def _get_config_snapshot(self) -> Dict:
         """Get current configuration snapshot."""
         from config import config, paths
+        tumor_pipeline = getattr(self.args, 'tumor_pipeline', config.TUMOR_PIPELINE)
+        label_storage, label_cache_mb = resolve_label_storage_options(self.args)
         
         return {
             'MIN_ADIPOCYTE_AREA_MICRONS': config.MIN_ADIPOCYTE_AREA_MICRONS,
@@ -332,9 +340,23 @@ class BatchProcessor:
             'IOU_THRESHOLD': config.IOU_THRESHOLD,
             'MERGE_IOU_THRESHOLD': config.MERGE_IOU_THRESHOLD,
             'CONFIDENCE_THRESHOLD': config.CONFIDENCE_THRESHOLD,
+            'TILE_EDGE_POLICY': getattr(self.args, 'tile_edge_policy', config.TILE_EDGE_POLICY),
+            'LABEL_STORAGE': label_storage,
+            'LABEL_CACHE_MB': label_cache_mb,
+            'COMPACT_LABEL_THRESHOLD_PIXELS': config.COMPACT_LABEL_THRESHOLD_PIXELS,
+            'COMPACT_LABEL_RAM_THRESHOLD_GIB': config.COMPACT_LABEL_RAM_THRESHOLD_GIB,
             'SCALING_FACTOR': config.SCALING_FACTOR,
             'DEFAULT_MPP': config.DEFAULT_MPP,
-            'ENABLE_TUMOR_SEGMENTATION': config.ENABLE_TUMOR_SEGMENTATION,
+            'ENABLE_TUMOR_SEGMENTATION': bool(
+                getattr(self.args, 'tumor_segmentation', config.ENABLE_TUMOR_SEGMENTATION)
+                or getattr(self.args, 'tumor_annotations', None)
+                or tumor_pipeline == 'manual'),
+            'TUMOR_PIPELINE': tumor_pipeline,
+            'TUMOR_ALGORITHM_VERSION': TUMOR_PIPELINE_VERSIONS[tumor_pipeline],
+            'TUMOR_MASK_POLICY': getattr(self.args, 'tumor_mask_policy', config.TUMOR_MASK_POLICY),
+            'TUMOR_ANNOTATIONS': getattr(self.args, 'tumor_annotations', config.TUMOR_ANNOTATIONS),
+            'INCLUDE_TUMOR_IN_QUPATH': bool(getattr(self.args, 'include_tumor_in_qupath', False)),
+            'TUMOR_MANUAL_MAX_DIM': getattr(self.args, 'tumor_manual_max_dim', config.TUMOR_MANUAL_MAX_DIM),
             'ENABLE_TISSUE_GUIDANCE': config.ENABLE_TISSUE_GUIDANCE,
             'DEBUG_MODE': config.DEBUG_MODE,
             'DEBUG_SAVE_UNPROCESSED_WINDOWS': getattr(config, 'DEBUG_SAVE_UNPROCESSED_WINDOWS', False),

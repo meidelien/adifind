@@ -8,6 +8,8 @@
 set -e
 
 DEFAULT_MODELS_ROOT="/app/models"
+CACHE_BASE="${XDG_CACHE_HOME:-${HOME}/.cache}"
+CACHE_MODELS_ROOT="${ADIFIND_CACHE_DIR:-${CACHE_BASE}/adifind/models}"
 MODELS_VALID=true
 
 echo "=========================================="
@@ -52,8 +54,10 @@ configure_model_dir() {
     if [ -f "$bundled_dir/$checkpoint_name" ]; then
         export "$env_var=$bundled_dir"
         echo "  OK: Using bundled $model_label model at $bundled_dir/$checkpoint_name"
+    elif [ -f "$CACHE_MODELS_ROOT/$checkpoint_name" ]; then
+        echo "  OK: Using cached $model_label model at $CACHE_MODELS_ROOT/$checkpoint_name"
     else
-        echo "  INFO: No bundled $model_label model found; AdiFind will attempt to download '$checkpoint_name' on demand."
+        echo "  INFO: '$checkpoint_name' is not cached; AdiFind will download it from the configured model repository when needed."
     fi
 }
 

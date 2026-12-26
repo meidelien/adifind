@@ -27,7 +27,7 @@ python code/main.py [image_path] [options]
 | Flag | Type | Default | Description |
 |:-----|:-----|:--------|:------------|
 | `image_path` | positional | required for most runs | Path to a WSI file or directory of images |
-| `--output_dir PATH` | string | auto-generated | Output directory, defaulting to `adifind_results_{name}_{timestamp}/` |
+| `--output_dir PATH` | string | auto-generated | Bindable output root; a new `run_{timestamp}/` directory is created beneath it. Without this flag, AdiFind uses an auto-generated directory. |
 | `--config_file PATH` | string | `None` | Path to a custom configuration file |
 
 ---
@@ -51,9 +51,14 @@ python code/main.py [image_path] [options]
 | `--tissue_guidance` | flag | off | Enable tissue-guided processing. See [Features and Workflows](features.md#tissue-guidance). |
 | `--save_tissue_window_grid` | flag | off | Save a thumbnail overlay of tissue-selected windows for debugging |
 | `--tumor_segmentation` | flag | off | Enable tumor segmentation and distance analysis. See [Features and Workflows](features.md#tumor-analysis). |
-| `--save_distance_map` | flag | off | Save the distance-colored visualization. Requires `--tumor_segmentation`. |
+| `--tumor_pipeline {legacy,legacy_single,interim_ensemble,manual}` | choice | `legacy` | Eight-view breast v1 voting, historical single-pass v1, four-view interim ensemble, or interactive manual boundaries. Manual implies tumor analysis and never loads a tumor model. |
+| `--tumor_manual_max_dim PIXELS` | int | `4096` | Maximum drawing/analysis grid dimension for manual boundaries; range 256–16384. Independent of adipocyte ROI detail. |
+| `--tumor_mask_policy {consensus,sensitive}` | choice | `consensus` | Select the mask used for distances. Legacy consensus requires at least four of eight votes followed by the minimum-component-area filter; sensitive uses the union. Sensitive is supported by `legacy` and `interim_ensemble`. |
+| `--tumor_annotations PATH` | path | `None` | Use saved level-0 QuPath GeoJSON as the authoritative tumour mask. Implies tumour analysis and bypasses model inference. Native manual files retain their recorded drawing grid and manual provenance. Single-slide runs only; use Load inside the manual editor to revise a file. |
+| `--save_distance_map` | flag | off | Save the distance-colored visualization. Requires tumour segmentation or `--tumor_annotations`. |
 | `--save_qupath_annotation` | flag | config default | Force saving the QuPath GeoJSON annotation for the current run |
 | `--skip_qupath_annotation` | flag | config default | Skip saving the QuPath GeoJSON annotation for the current run |
+| `--include_tumor_in_qupath` | flag | off | Include separate tumor annotations in the main QuPath GeoJSON. Requires an enabled tumor workflow; adipocyte distance measurements are exported independently. |
 | `--extended_properties` | flag | off | Calculate additional morphological properties |
 | `--profiling` | flag | off | Enable detailed timing and profiling output |
 
@@ -76,6 +81,14 @@ python code/main.py [image_path] [options]
 `--show_adipocyte_ids` and `--hide_adipocyte_ids` are mutually exclusive. The same applies to `--show_grid` and `--hide_grid`.
 `--save_image_annotation` and `--skip_image_annotation` are also mutually exclusive, and they override `config.SAVE_ANNOTATED_IMAGE` for the current run only.
 `--save_qupath_annotation` and `--skip_qupath_annotation` are also mutually exclusive, and they override the QuPath GeoJSON export settings for the current run only.
+
+`--include_tumor_in_qupath` adds tumor outlines to `*_qupath_annotations.geojson`; it does not enable tumor analysis or force GeoJSON saving. Use it with `--tumor_segmentation`, `--tumor_annotations`, or a `manual` tumor pipeline. `--skip_qupath_annotation` suppresses the entire main GeoJSON even when tumor inclusion is requested. Existing separate tumor GeoJSON outputs keep their current behavior.
+
+```bash
+adifind slide.svs --tumor_segmentation --include_tumor_in_qupath
+```
+
+Resumed batches retain the saved tumor-inclusion choice. Adding `--include_tumor_in_qupath` when resuming enables inclusion for slides still awaiting processing; completed exports are not regenerated.
 
 ---
 

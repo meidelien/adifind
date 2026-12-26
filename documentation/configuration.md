@@ -36,9 +36,9 @@ Each configured directory must contain the canonical AdiFind checkpoint filename
 
 | Variable | Default | Description |
 |:---------|:--------|:------------|
-| `ADIFIND_ADIPOCYTE_MODEL_DIR` | auto-download if authenticated or public | Directory containing adipocyte model weights |
-| `ADIFIND_TUMOR_MODEL_DIR` | auto-download if authenticated or public | Directory containing tumor model weights |
-| `ADIFIND_TISSUE_MODEL_DIR` | auto-download if authenticated or public | Directory containing tissue-guidance model weights |
+| `ADIFIND_ADIPOCYTE_MODEL_DIR` | bundled or cached model | Directory containing adipocyte model weights |
+| `ADIFIND_TUMOR_MODEL_DIR` | bundled or cached model | Directory containing tumor model weights |
+| `ADIFIND_TISSUE_MODEL_DIR` | bundled or cached model | Directory containing tissue-guidance model weights |
 
 Example:
 
@@ -68,9 +68,8 @@ Canonical checkpoint filenames:
 |:---------|:--------|:------------|
 | `ADIFIND_HF_REPO` | `letarg/adifind` | HuggingFace repository used for model downloads |
 | `ADIFIND_CACHE_DIR` | platform default | Override the local model cache directory |
-| `HF_TOKEN` | unset | Optional Hugging Face token for private model repositories |
 
-The current AdiFind model repo is private. Until it is public, unauthenticated users should prefer local canonical model directories.
+Standard wheels include all three checkpoints. Existing cached files take precedence over bundled checkpoints; missing checkpoints are downloaded on first use.
 
 Default cache locations:
 
@@ -122,6 +121,11 @@ For deployment examples, see [Deployment](deployment.md).
 | Option | Type | Default | Description |
 |:-------|:-----|:--------|:------------|
 | `ENABLE_TUMOR_SEGMENTATION` | bool | `True` | Master toggle for tumor detection capability |
+| `TUMOR_PIPELINE` | string | `legacy` | Eight-view `legacy`, historical `legacy_single`, `interim_ensemble`, or model-free `manual` drawing |
+| `TUMOR_MANUAL_MAX_DIM` | int | `4096` | Manual drawing and distance grid maximum dimension; 256–16384 through `--tumor_manual_max_dim` |
+| `TUMOR_ALGORITHM_VERSION` | string | `legacy_d4_v1` | Resolved method identifier recorded in run and batch snapshots; historical single pass uses `legacy_single_v1`, manual boundaries use `manual_polygon_v1` |
+| `TUMOR_MASK_POLICY` | string | `consensus` | Interim distance mask: `consensus` or `sensitive` |
+| `TUMOR_ANNOTATIONS` | path / `None` | `None` | Reviewed level-0 QuPath GeoJSON that overrides inference |
 | `SHOW_TUMOR_BOUNDARIES` | bool | `True` | Display tumor boundaries on annotated images |
 | `USE_GPU_INFERENCE` | bool | `True` | Run Detectron2 inference on a GPU-capable PyTorch backend when available |
 | `USE_CUPY` | bool | `True` | Enable CuPy-backed distance transforms and other array-heavy GPU ops |
@@ -227,6 +231,7 @@ For the CLI, `--save_image_annotation` and `--skip_image_annotation` override `S
 |:-------|:-----|:--------|:------------|
 | `ENABLE_QUPATH_EXPORT` | bool | `True` | Enable QuPath GeoJSON annotation export |
 | `SAVE_QUPATH_GEOJSON` | bool | `True` | Save the QuPath GeoJSON annotation file |
+| `INCLUDE_TUMOR_IN_QUPATH` | bool | `False` | Include separate tumor annotations in the main GeoJSON; set by `--include_tumor_in_qupath`, reset to off when omitted from a new run |
 | `SAVE_QUPATH_SCRIPT` | bool | `True` | Reserved compatibility setting; QuPath Groovy script export is not implemented in the current runtime path |
 | `QUPATH_ANNOTATION_CLASS` | string | `Adipocyte` | Class name used for annotations |
 | `INCLUDE_MEASUREMENTS_IN_QUPATH` | bool | `True` | Include measurements in GeoJSON properties |
@@ -310,6 +315,14 @@ For the CLI, `--save_qupath_annotation` and `--skip_qupath_annotation` override 
 | `INPLACE_LABEL_REMAPPING` | bool | `True` | Use in-place label remapping |
 | `PARALLEL_CHUNK_PROCESSING` | bool | `True` | Parallelize chunk processing |
 | `CHUNK_WORKERS` | int | `12` | Chunk-processing worker threads |
+| `LABEL_STORAGE` | string | `auto` | Select automatic, dense (`memory`), memory-mapped (`memmap`), or lossless compressed (`compact`) label storage with `--label_storage` |
+| `LABEL_CACHE_MB` | int | `64` | Decoded compact-label tile cache in MiB, with a minimum of 1. Set it per run with `--label_cache_mb` |
+
+With `auto`, final-raster analyses use compact storage for slides over 500 million
+pixels when total RAM is below 128 GiB or cannot be detected. Compact storage
+requires the `recover_internal` or `exclude_internal` tile-edge policy. The
+cache budget applies only to decoded label tiles. See [Compact label storage](compact-label-memory.md)
+for storage behavior, limits, and benchmarks.
 
 ### Low-memory mode
 

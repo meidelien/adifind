@@ -9,6 +9,7 @@
 #   the analysis script (done in a tiny launcher in the subprocess)
 # ------------------------------------------------------------
 
+
 import sys
 import os
 import re
@@ -31,6 +32,9 @@ DEFAULTS = {
     "image_path": r"",                # empty = leave script default
     "output_dir": r"",                # empty = leave script default
     "enable_tumor": False,
+    "tumor_source": "automatic",
+    "tumor_annotations": "",
+    "tumor_manual_max_dim": 4096,
     "enable_tissue": True,
     "min_area_um2": 250,              # matches config.MIN_ADIPOCYTE_AREA_MICRONS
     "max_area_um2": 25000,            # matches config.MAX_ADIPOCYTE_AREA_MICRONS
@@ -119,6 +123,7 @@ GPU_STAGE_LABELS = {
     "runtime_startup": "runtime startup",
     "runtime_image_load": "image load",
     "runtime_model_setup": "model setup",
+    "runtime_tumor_annotation": "draw tumor boundaries",
     "runtime_window_generation": "window generation",
     "runtime_window_execution": "window execution",
 }
@@ -260,6 +265,9 @@ class RunConfig:
     image_path: str = DEFAULTS["image_path"]
     output_dir: str = DEFAULTS["output_dir"]
     enable_tumor: bool = DEFAULTS["enable_tumor"]
+    tumor_source: str = DEFAULTS["tumor_source"]
+    tumor_annotations: str = DEFAULTS["tumor_annotations"]
+    tumor_manual_max_dim: int = DEFAULTS["tumor_manual_max_dim"]
     enable_tissue: bool = DEFAULTS["enable_tissue"]
     min_area_um2: int = DEFAULTS["min_area_um2"]
     max_area_um2: int = DEFAULTS["max_area_um2"]
@@ -321,6 +329,12 @@ def build_cli_argv(cfg: RunConfig, *, gpu_probe_only: bool = False) -> list[str]
         cli.append("--tissue_guidance")
     if cfg.enable_tumor:
         cli.append("--tumor_segmentation")
+        if cfg.tumor_source == 'manual':
+            cli += ['--tumor_pipeline', 'manual', '--tumor_manual_max_dim', str(cfg.tumor_manual_max_dim)]
+        elif cfg.tumor_source == 'file':
+            if not cfg.tumor_annotations:
+                raise ValueError('Choose a tumor GeoJSON file before running.')
+            cli += ['--tumor_annotations', _normalize_path_for_cli(cfg.tumor_annotations)]
 
     if cfg.save_distance_map:
         cli.append("--save_distance_map")
@@ -825,12 +839,32 @@ class MainWindow(QtWidgets.QMainWindow):
         g.addWidget(self.basicGroup, row, 0, 1, 3)
         row += 1
 
-        self.cbTumor = QtWidgets.QCheckBox("Enable tumour segmentation")
+        self.cbTumor = QtWidgets.QCheckBox("Enable tumor analysis")
         self.cbTumor.setChecked(self.cfg.enable_tumor)
         self.cbTumor.setToolTip(
-            "Segment and exclude tumour regions from adipocyte analysis.\n"
-            "Useful for samples containing both tumour and adipose tissue."
+            "Use a model or your own tumor boundaries for distance measurements and overlays."
         )
+        self.cmbTumorSource = QtWidgets.QComboBox()
+        for label, value in [('Automatic model', 'automatic'), ('Draw manually', 'manual'),
+                             ('Load saved GeoJSON', 'file')]:
+            self.cmbTumorSource.addItem(label, value)
+        self.leTumorAnnotations = QtWidgets.QLineEdit()
+        self.leTumorAnnotations.setReadOnly(True)
+        self.leTumorAnnotations.setPlaceholderText('Tumor GeoJSON for this slide')
+        self.btnLoadTumor = QtWidgets.QPushButton('Load boundaries')
+        self.btnLoadTumor.clicked.connect(self._choose_tumor_annotations)
+        self.btnClearTumor = QtWidgets.QPushButton('Clear')
+        self.btnClearTumor.clicked.connect(self.leTumorAnnotations.clear)
+        self.sbTumorManualMaxDim = QtWidgets.QSpinBox()
+        self.sbTumorManualMaxDim.setRange(256, 16384)
+        self.sbTumorManualMaxDim.setSingleStep(256)
+        self.sbTumorManualMaxDim.setValue(self.cfg.tumor_manual_max_dim)
+        self.sbTumorManualMaxDim.setToolTip('Drawing and tumor distance grid maximum dimension. Higher values use more memory.')
+        self.lblTumorManualMaxDim = QtWidgets.QLabel('Drawing detail:')
+        self.cmbTumorSource.currentIndexChanged.connect(self._update_tumor_source_state)
+        self.cbTumor.toggled.connect(self._update_tumor_source_state)
+        # An annotation path is for this input only, never silently another slide.
+        self.leInput.textChanged.connect(self.leTumorAnnotations.clear)
 
         self.cbTissue = QtWidgets.QCheckBox("Enable tissue guidance")
         self.cbTissue.setChecked(self.cfg.enable_tissue)
@@ -909,6 +943,15 @@ class MainWindow(QtWidgets.QMainWindow):
         processingRow1.addWidget(self.cbTissue)
         processingRow1.addStretch(1)
         processingLayout.addLayout(processingRow1)
+        tumorRow = QtWidgets.QHBoxLayout()
+        tumorRow.addWidget(QtWidgets.QLabel('Tumor source:'))
+        tumorRow.addWidget(self.cmbTumorSource)
+        tumorRow.addWidget(self.leTumorAnnotations, 1)
+        tumorRow.addWidget(self.btnLoadTumor)
+        tumorRow.addWidget(self.btnClearTumor)
+        tumorRow.addWidget(self.lblTumorManualMaxDim)
+        tumorRow.addWidget(self.sbTumorManualMaxDim)
+        processingLayout.addLayout(tumorRow)
 
         processingRow2 = QtWidgets.QHBoxLayout()
         processingRow2.addWidget(self.cbRoiFreehand)
@@ -1378,6 +1421,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _sync_contextual_state(self):
         self._on_roi_toggled(self.cbRoiFreehand.isChecked())
+        self._update_tumor_source_state()
         self._update_annotated_output_state()
         self._update_distance_map_state()
 
@@ -1408,6 +1452,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.leInput.setText(st.value("image_path", self.leInput.text()))
         self.leOutput.setText(st.value("output_dir", self.leOutput.text()))
         self.cbTumor.setChecked(st.value("enable_tumor", self.cbTumor.isChecked(), type=bool))
+        _set_combo_to_value(self.cmbTumorSource, st.value('tumor_source', 'automatic'), 'automatic')
+        self.sbTumorManualMaxDim.setValue(st.value('tumor_manual_max_dim', 4096, type=int))
+        # Paths deliberately remain session-specific.
+        self.leTumorAnnotations.clear()
         self.cbTissue.setChecked(st.value("enable_tissue", self.cbTissue.isChecked(), type=bool))
         
         # Numeric controls
@@ -1547,6 +1595,9 @@ class MainWindow(QtWidgets.QMainWindow):
         st.setValue("image_path", self.leInput.text())
         st.setValue("output_dir", self.leOutput.text())
         st.setValue("enable_tumor", self.cbTumor.isChecked())
+        st.setValue('tumor_source', self.cmbTumorSource.currentData())
+        st.setValue('tumor_manual_max_dim', self.sbTumorManualMaxDim.value())
+        st.remove('tumor_annotations')
         st.setValue("enable_tissue", self.cbTissue.isChecked())
         st.setValue("batch_size", self.sbBatchSize.value())
         st.setValue("min_area_um2", self.sbMinArea.value())
@@ -1695,6 +1746,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.leInput.clear()
         self.leOutput.clear()
         self.cbTumor.setChecked(DEFAULTS["enable_tumor"])
+        _set_combo_to_value(self.cmbTumorSource, 'automatic', 'automatic')
+        self.sbTumorManualMaxDim.setValue(4096)
+        self.leTumorAnnotations.clear()
         self.cbTissue.setChecked(DEFAULTS["enable_tissue"])
         self.sbBatchSize.setValue(DEFAULTS["batch_size"] or 6)
         self.sbMinArea.setValue(DEFAULTS["min_area_um2"])
@@ -1734,6 +1788,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_resume_mode(False)
         
         self.status.showMessage("All settings reset to defaults", 3000)
+
+    def _update_tumor_source_state(self, *_):
+        editable = self.cbTumor.isChecked() and not self._resume_mode
+        source = self.cmbTumorSource.currentData()
+        self.cmbTumorSource.setEnabled(editable)
+        for widget in (self.leTumorAnnotations, self.btnLoadTumor, self.btnClearTumor):
+            widget.setVisible(source == 'file')
+            widget.setEnabled(editable)
+        for widget in (self.lblTumorManualMaxDim, self.sbTumorManualMaxDim):
+            widget.setVisible(source == 'manual')
+            widget.setEnabled(editable)
+
+    def _choose_tumor_annotations(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, 'Load tumor boundaries for the selected slide', '', 'GeoJSON (*.geojson *.json)')
+        if path:
+            self.leTumorAnnotations.setText(path)
 
     # ---------- ROI helpers ----------
     def _on_roi_toggled(self, checked: bool):
@@ -1898,6 +1969,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
             self.cbTissue.setChecked(bool(args.get("tissue_guidance", self.cbTissue.isChecked())))
             self.cbTumor.setChecked(bool(args.get("tumor_segmentation", self.cbTumor.isChecked())))
+            source = ('file' if args.get('tumor_annotations') else
+                      'manual' if args.get('tumor_pipeline') == 'manual' else 'automatic')
+            _set_combo_to_value(self.cmbTumorSource, source, 'automatic')
+            self.leTumorAnnotations.setText(args.get('tumor_annotations') or '')
+            self.sbTumorManualMaxDim.setValue(int(args.get('tumor_manual_max_dim', 4096)))
+            if source != 'automatic':
+                self.cbTumor.setChecked(True)
             _set_combo_to_value(
                 self.cmbDebugMode,
                 _normalize_debug_mode(args.get("debug", self.cmbDebugMode.currentData())),
@@ -1995,6 +2073,8 @@ class MainWindow(QtWidgets.QMainWindow):
         settings_controls = [
             self.sbBatchSize, self.sbMinArea, self.sbMaxArea,
             self.cbTumor, self.cbTissue,
+            self.cmbTumorSource, self.leTumorAnnotations, self.btnLoadTumor, self.btnClearTumor,
+            self.sbTumorManualMaxDim,
             self.cbShowAdipocyteIds, self.cbShowGrid,
             self.cbRoiFreehand, self.leRoiPolygonFile, self.btnLoadRoi, self.btnClearRoi,
             self.sbRoiMaxDim, self.dsbRoiMinCoverage,
@@ -2179,6 +2259,9 @@ class MainWindow(QtWidgets.QMainWindow):
             image_path=_normalize_path_for_cli(self.leInput.text()),
             output_dir=_normalize_path_for_cli(self.leOutput.text()),
             enable_tumor=self.cbTumor.isChecked(),
+            tumor_source=str(self.cmbTumorSource.currentData()),
+            tumor_annotations=_normalize_path_for_cli(self.leTumorAnnotations.text()),
+            tumor_manual_max_dim=int(self.sbTumorManualMaxDim.value()),
             enable_tissue=self.cbTissue.isChecked(),
             min_area_um2=self.sbMinArea.value(),
             max_area_um2=self.sbMaxArea.value(),
@@ -2222,6 +2305,11 @@ class MainWindow(QtWidgets.QMainWindow):
         cfg = self._collect_cfg()
         img_path = cfg.image_path
         resume_batch = cfg.resume_batch
+        if cfg.enable_tumor and cfg.tumor_source == 'file' and not resume_batch:
+            if not os.path.isfile(cfg.tumor_annotations) or os.path.isdir(img_path):
+                QtWidgets.QMessageBox.warning(self, 'Tumor boundaries required',
+                    'Select one slide and an existing tumor GeoJSON file. For a batch, use Draw manually or Automatic model.')
+                return
         
         # Allow running if resume_batch is set (no input file/folder required)
         if not img_path and not resume_batch and not cfg.allow_resume:
