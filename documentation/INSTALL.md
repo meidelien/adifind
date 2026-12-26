@@ -20,6 +20,8 @@ For a first-run walkthrough after setup, see [Quick Start](getting-started.md). 
 | HPC cluster | [Track C: Apptainer / Singularity (HPC)](#track-c-apptainer--singularity-hpc) |
 | Custom pip environment | [Manual Installation (pip)](#manual-installation-pip) |
 
+**RTX 50-series GPUs** can use the CUDA 12.8 option under [Manual Linux pip install](#manual-linux-pip-install). This path also works in WSL and was tested on an RTX 5090. The Conda setup and GPU container examples in this guide use CUDA 12.1. See [PyTorch's Blackwell support notes](https://pytorch.org/blog/pytorch-2.7/).
+
 > **Models:** Standard wheels include all three model checkpoints (about 2.4 GiB). Building a wheel from source downloads them automatically unless they are already in `ADIFIND_CACHE_DIR`; allow sufficient disk space for the build. The Conda installers and container builds prepare the models automatically. For an editable pip install, run `adifind-download-models` after installation.
 
 > **Distributing wheels:** The current bundled wheel exceeds [GitHub's 2 GiB release-asset limit](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas) and [PyPI's default per-file limit](https://docs.pypi.org/project-management/storage-limits/). Use suitable external hosting or request a PyPI limit increase.
@@ -340,7 +342,7 @@ Use this advanced path if you prefer to manage dependencies yourself, or if Trac
 
 ### Manual Linux pip install
 
-Use this path for a custom Linux Python environment instead of the recommended Conda install. This path requires Python 3.9+, Git, and a Linux build toolchain suitable for Detectron2 source builds.
+Use this path for a custom Python environment on Linux or WSL. It requires Python 3.9+, Git, and a C++ build toolchain suitable for building Detectron2.
 
 #### 1. Clone the repository
 
@@ -371,11 +373,13 @@ Use your distribution's package manager for equivalent OpenSlide packages on oth
 
 #### 4. Install PyTorch
 
-Choose one PyTorch command for your machine. The tested versions below retain
-the TorchScript API required by Detectron2 and fvcore. Other GPU-compatible
-versions below 2.16 may also work but should be validated with Detectron2.
+Choose one PyTorch command for your machine. The CUDA 12.8 option was tested
+with Python 3.10 on an RTX 5090 in WSL.
 
 ```bash
+# CUDA 12.8 (RTX 50-series)
+pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
+
 # CUDA 12.1
 pip install torch==2.3.0 torchvision==0.18.0 --index-url https://download.pytorch.org/whl/cu121
 
@@ -389,9 +393,14 @@ pip install torch==2.3.0 torchvision==0.18.0 --index-url https://download.pytorc
 #### 5. Install Detectron2 and AdiFind
 
 ```bash
-pip install 'git+https://github.com/facebookresearch/detectron2.git'
+python -m pip install 'setuptools>=70.1,<82' 'numpy<2' wheel
+python -m pip install --no-build-isolation 'git+https://github.com/facebookresearch/detectron2.git@8b61e102e7708427e039ecd9691bf159f4d34e5d'
 pip install .
 ```
+
+For the tested WSL setup, prepend `CUDA_VISIBLE_DEVICES=-1` to the Detectron2
+install command. This builds its CPU extensions for that command only. PyTorch
+and torchvision still use the GPU for AdiFind inference.
 
 #### 6. Validate the Linux pip install
 

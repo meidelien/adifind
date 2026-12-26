@@ -2,27 +2,26 @@
 
 ## 1.0.1 - 2026-12-25
 
-This update adds workflow options and improves processing of large whole-slide
-images.
+### Big slides, less RAM
+
+AdiFind can now store full-resolution segmentation labels as losslessly compressed
+tiles on disk. It cleans up the temporary files when the run finishes.
+
+By default, compact storage kicks in for slides over **500 million pixels**
+when the machine has **less than 128 GiB of RAM** or AdiFind can't detect total RAM.
+Use `--label_storage compact` to select it explicitly. The decoded tile cache
+defaults to **64 MiB** and can be adjusted with `--label_cache_mb`.
+
+In one large-slide benchmark, **peak RAM dropped from 104.1 GiB to 3.1 GiB**.
+The run took about **28% longer**. [Benchmark details](documentation/compact-label-memory.md#real-large-slide-benchmark-2026-12-04)
+
+### Other changes
 
 - Added manual tumor-boundary workflows alongside automatic tumor analysis.
-- Improved slide processing and exports, including more reliable recovery of
-  adipocytes at internal tile seams.
-- Reduced memory use for final-raster analysis on qualifying large slides.
-- Fixed non-editable wheel installation and the Python API and CLI entry points;
-  standard wheels now include all three model checkpoints.
+- Automatic tumor segmentation now combines eight views of the slide thumbnail.
+  This can change tumor masks and adipocyte-to-tumor distances.
+- Updated the quickstart notebook to check GPU compatibility and fall back to CPU.
+- Fixed wheel installation and the Python API and CLI entry points. Standard
+  wheels now include all three model checkpoints.
 - Removed tracked Python bytecode, runtime logs, and generated resolution
   caches from the source tree; these files are now ignored.
-
-### Behavior to review before updating
-
-Internal tile-seam recovery is now the default. It excludes incomplete edge
-views and can change masks, areas, counts, and cell IDs compared with earlier
-versions. Use `--tile_edge_policy legacy` to retain the previous seam behavior.
-Physical slide borders and general segmentation errors are not changed by this
-option.
-
-Automatic tumor segmentation now combines eight views of the slide thumbnail.
-This can change tumor masks and adipocyte distances. Use
-`--tumor_pipeline legacy_single` to select the previous single-view tumor model
-workflow.
